@@ -62,10 +62,19 @@ build/
 ehthumbs.db
 Thumbs.db
 
-# Logs and databases
+# Logs, runtime data, and databases
 *.log
+*.bak
 *.db
 *.sqlite3
+jarvis_data.json
+jarvis_config.json
+jarvis_conversations/
+jarvis_projects/
+MAIN_JARVIS_SOFTWARE/jarvis_data.json
+MAIN_JARVIS_SOFTWARE/jarvis_data.bak
+MAIN_JARVIS_SOFTWARE/*.log
+MAIN_JARVIS_SOFTWARE/src/*.log
 
 # ===== BUILD / RELEASE ARTIFACTS =====
 dist/

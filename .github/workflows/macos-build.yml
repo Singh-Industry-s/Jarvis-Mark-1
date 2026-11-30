@@ -1,16 +1,17 @@
-name: Build macOS App (Apple Silicon)
+name: Build macOS App
 
 on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
 
 jobs:
   build-macos:
     runs-on: macos-latest
 
     steps:
-      - name: Checkout repo
+      - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Set up Python
@@ -24,17 +25,32 @@ jobs:
           pip install pyinstaller
           pip install -r requirements.txt
 
-      - name: Build app (ARM64)
+      - name: Run test suite
+        env:
+          QT_QPA_PLATFORM: offscreen
         run: |
-          pyinstaller --name JARVIS --windowed --noconsole --icon=NONE --noconfirm MAIN_JARVIS_SOFTWARE/jarvisgui.py
+          python -m unittest discover -s tests -v
 
-      - name: Zip build
+      - name: Build macOS application bundle
+        run: |
+          pyinstaller --name "JARVIS Ultimate Edition" \
+            --windowed --noconfirm --clean \
+            --paths MAIN_JARVIS_SOFTWARE \
+            --osx-entitlements-file entitlements.plist \
+            MAIN_JARVIS_SOFTWARE/jarvisgui.py
+
+      - name: Package DMG and ZIP
         run: |
           cd dist
-          zip -r JARVIS-macOS-arm64.zip JARVIS.app
+          zip -r "JARVIS-Ultimate-Edition-macOS.zip" "JARVIS Ultimate Edition.app"
+          hdiutil create -volname "JARVIS Ultimate Edition" \
+            -srcfolder "JARVIS Ultimate Edition.app" \
+            -ov -format UDZO "JARVIS-Ultimate-Edition-macOS.dmg"
 
-      - name: Upload artifact
+      - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: JARVIS-macOS-arm64
-          path: dist/JARVIS-macOS-arm64.zip
+          name: JARVIS-Ultimate-Edition-macOS
+          path: |
+            dist/JARVIS-Ultimate-Edition-macOS.zip
+            dist/JARVIS-Ultimate-Edition-macOS.dmg
