@@ -68,4 +68,4 @@ JARVIS is equipped with a comprehensive safety layer. High-risk operations like 
 
 ---
 
-*© 2024 Singh Industries | Engineered by Mr. Prabhnoor Singh*
+*© 2026 Singh Industries | Engineered by Mr. Prabhnoor Singh*

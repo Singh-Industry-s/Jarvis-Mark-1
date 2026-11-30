@@ -1,6 +1,7 @@
 pyttsx3>=2.90
 speechrecognition>=3.8.1
 pyautogui>=0.9.54
+pyperclip>=1.8.2
 pyaudio>=0.2.11
 opencv-python>=4.8.0
 numpy>=1.24.0
@@ -12,6 +13,7 @@ pillow>=10.0.0
 pywin32>=305; sys_platform == "win32"
 python-dotenv>=1.0.0
 PyQt5>=5.15.0
+pygame>=2.5.0
 yt-dlp>=2023.10.13
 python-vlc>=3.0.18
 gtts>=2.3.2

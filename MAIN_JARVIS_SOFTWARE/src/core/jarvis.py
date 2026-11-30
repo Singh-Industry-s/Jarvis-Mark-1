@@ -16,6 +16,7 @@ import subprocess
 import webbrowser
 import re
 import json
+import math
 import logging
 import random
 import shutil
@@ -31,6 +32,21 @@ from functools import lru_cache, wraps
 from collections import deque
 import queue
 import tempfile
+
+# Load environment variables from .env file
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    # Fallback: manually parse .env from module dir or parent root if python-dotenv not installed
+    for _env_path in (Path(__file__).parent / '.env', Path(__file__).parent.parent / '.env'):
+        if _env_path.exists():
+            with open(_env_path) as _env_f:
+                for _line in _env_f:
+                    _line = _line.strip()
+                    if _line and not _line.startswith('#') and '=' in _line:
+                        _key, _val = _line.split('=', 1)
+                        os.environ.setdefault(_key.strip(), _val.strip().strip('"').strip("'"))
 
 # ============================================================================
 # OPTIONAL IMPORTS WITH FALLBACKS
@@ -147,9 +163,14 @@ class OSType(Enum):
 
 class SystemState(Enum):
     IDLE = "idle"
+    INITIALIZING = "initializing"
     LISTENING = "listening"
-    SPEAKING = "speaking"
+    USER_SPEAKING = "user_speaking"
     PROCESSING = "processing"
+    THINKING = "thinking"
+    SPEAKING = "speaking"
+    INTERRUPTED = "interrupted"
+    ERROR = "error"
     ALERT = "alert"
     PLAYING_MUSIC = "playing_music"
 
@@ -237,29 +258,34 @@ class ConfigManager:
             "weather_api_key": os.environ.get("WEATHER_API_KEY", ""),
             "weather_api_host": "weatherapi-com.p.rapidapi.com",
             "language": "en",
+            "language_mode": "auto",
             "auto_detect_language": True,
             "hotword": "jarvis",
             "user_name": "sir",
             "wake_word_enabled": True,
+            "double_clap_enabled": True,
+            "clap_sensitivity": 1.0,
             "push_to_talk": False,
-            "continuous_listening": False,
-            "interrupt_enabled": False,
-            "max_tokens": 500,
-            "temperature": 0.7,
-            "tts_rate": 200,
-            "tts_voice": "default",
+            "continuous_listening": True,
+            "interrupt_enabled": True,
+            "barge_in_threshold": 2.4,
+            "vad_silence_duration": 0.9,
+            "max_tokens": 700,
+            "temperature": 0.75,
+            "tts_rate": 195,
+            "tts_voice": "Daniel",
             "listen_timeout": 5,
-            "phrase_time_limit": 8,
-            "energy_threshold": 3000,
+            "phrase_time_limit": 15,
+            "energy_threshold": 300,
             "dynamic_energy": True,
-            "ambient_noise_duration": 0.5,
-            "ai_timeout": 8,
+            "ambient_noise_duration": 0.8,
+            "ai_timeout": 12,
             "parallel_processing": True,
             "require_confirmation": True,
             "safe_mode": False,
             "cache_responses": True,
-            "max_context_length": 4,
-            "context_memory_size": 8,
+            "max_context_length": 12,
+            "context_memory_size": 16,
             "system_monitoring": True,
             "cpu_warning_threshold": 85,
             "battery_warning_threshold": 20,
@@ -440,10 +466,8 @@ class ContextMemory:
     
     def resolve_reference(self, text: str) -> Optional[str]:
         text_lower = text.lower()
-        pronouns = ['it', 'that', 'this', 'them']
-        for pronoun in pronouns:
-            if pronoun in text_lower:
-                return self.references.get('last_target')
+        if re.search(r'\b(it|that|this|them)\b', text_lower):
+            return self.references.get('last_target')
         return None
     
     def clear(self):
@@ -538,14 +562,17 @@ class SystemAwarenessMonitor:
 # DATA MANAGER
 # ============================================================================
 class DataManager:
+    SCHEMA_VERSION = "2.0"
+
     def __init__(self, data_file: str = "jarvis_data.json"):
         self.data_file = Path(data_file)
-        self.data = self._load_data()
         self._lock = threading.RLock()
         self._dirty = False
         self._shutdown = False
+        self.data = self._load_data()
     
     def _load_data(self) -> Dict[str, Any]:
+        now_iso = datetime.now().isoformat()
         default_data = {
             "reminders": [],
             "notes": [],
@@ -559,22 +586,64 @@ class DataManager:
             "session_memory": [],
             "call_history": [],
             "music_history": [],
+            "user_preferences": {},
+            "response_log": [],
+            "custom_commands": {},
+            "quick_actions": {},
+            "stats": {
+                "total_commands": 0,
+                "session_count": 0,
+                "last_used": now_iso,
+                "updated_at": now_iso,
+                "schema_version": self.SCHEMA_VERSION,
+            },
         }
         
         if self.data_file.exists():
             try:
                 with open(self.data_file, 'r') as f:
                     loaded = json.load(f)
-                    default_data.update(loaded)
+                    if isinstance(loaded, dict):
+                        loaded_stats = loaded.get("stats") if isinstance(loaded.get("stats"), dict) else {}
+                        default_data.update(loaded)
+                        merged_stats = {
+                            "total_commands": max(
+                                int(loaded_stats.get("total_commands", 0) or 0),
+                                len(default_data.get("command_history", [])),
+                            ),
+                            "session_count": int(loaded_stats.get("session_count", 0) or 0),
+                            "last_used": loaded_stats.get("last_used") or now_iso,
+                            "updated_at": now_iso,
+                            "schema_version": self.SCHEMA_VERSION,
+                        }
+                        default_data["stats"] = merged_stats
             except Exception as e:
                 logger.error(f"Error loading data: {e}")
         return default_data
+
+    def _touch_stats(self):
+        now_iso = datetime.now().isoformat()
+        stats = self.data.setdefault("stats", {})
+        stats.setdefault("total_commands", len(self.data.get("command_history", [])))
+        stats.setdefault("session_count", 0)
+        stats["last_used"] = now_iso
+        stats["updated_at"] = now_iso
+        stats["schema_version"] = self.SCHEMA_VERSION
+
+    def start_session(self):
+        """Record a new active session in the database."""
+        with self._lock:
+            self._touch_stats()
+            self.data["stats"]["session_count"] = int(self.data["stats"].get("session_count", 0)) + 1
+            self._dirty = True
+            self.save(force=True)
     
     def save(self, force: bool = False):
         if not self._dirty and not force:
             return
         with self._lock:
             try:
+                self._touch_stats()
                 temp_file = self.data_file.with_suffix('.tmp')
                 with open(temp_file, 'w') as f:
                     json.dump(self.data, f, indent=2)
@@ -585,13 +654,21 @@ class DataManager:
     
     def log_command(self, command: str):
         with self._lock:
+            now_iso = datetime.now().isoformat()
             self.data.setdefault("command_history", []).append({
                 "command": command,
-                "timestamp": datetime.now().isoformat()
+                "timestamp": now_iso
             })
             if len(self.data["command_history"]) > 1000:
                 self.data["command_history"] = self.data["command_history"][-1000:]
+            freq = self.data.setdefault("frequent_commands", {})
+            key = command.strip().lower()
+            if key:
+                freq[key] = int(freq.get(key, 0)) + 1
+            stats = self.data.setdefault("stats", {})
+            stats["total_commands"] = int(stats.get("total_commands", 0)) + 1
             self._dirty = True
+            self.save()
     
     def log_music(self, title: str, artist: str = None):
         with self._lock:
@@ -603,11 +680,27 @@ class DataManager:
             if len(self.data["music_history"]) > 500:
                 self.data["music_history"] = self.data["music_history"][-500:]
             self._dirty = True
+            self.save()
+    
+    def log_call(self, call_type: str, contact: str, status: str):
+        """Log a WhatsApp call to call history"""
+        with self._lock:
+            self.data.setdefault("call_history", []).append({
+                "type": call_type,
+                "contact": contact,
+                "status": status,
+                "timestamp": datetime.now().isoformat()
+            })
+            if len(self.data["call_history"]) > 500:
+                self.data["call_history"] = self.data["call_history"][-500:]
+            self._dirty = True
+            self.save()
     
     def add_reminder(self, reminder: Reminder):
         with self._lock:
             self.data.setdefault("reminders", []).append(asdict(reminder))
             self._dirty = True
+            self.save()
     
     def get_reminders(self) -> List[Reminder]:
         return [Reminder(**r) for r in self.data.get("reminders", [])]
@@ -616,54 +709,273 @@ class DataManager:
         with self._lock:
             self.data.setdefault("notes", []).append(asdict(note))
             self._dirty = True
+            self.save()
     
     def get_notes(self) -> List[Note]:
         return [Note(**n) for n in self.data.get("notes", [])]
     
-    def log_call(self, call_type: str, contact: str, status: str):
-        with self._lock:
-            self.data.setdefault("call_history", []).append({
-                "type": call_type,
-                "contact": contact,
-                "status": status,
-                "timestamp": datetime.now().isoformat()
-            })
-            if len(self.data["call_history"]) > 100:
-                self.data["call_history"] = self.data["call_history"][-100:]
-            self._dirty = True
-
     def shutdown(self):
         self._shutdown = True
         self.save(force=True)
 
 # ============================================================================
+# CONVERSATION MANAGER (TEXT + AUDIO + AUTO-HEADLINES + SEARCH)
+# ============================================================================
+class ConversationManager:
+    """Persistent conversation store supporting text, audio, auto-headlines, and search."""
+
+    def __init__(self, base_dir: str = "jarvis_conversations"):
+        self.base_dir = Path(base_dir)
+        self.audio_dir = self.base_dir / "audio"
+        self.index_file = self.base_dir / "conversations.json"
+        self._lock = threading.RLock()
+        self.conversations: Dict[str, Dict[str, Any]] = {}
+        self.active_id: Optional[str] = None
+        self._ensure_dirs()
+        self._load()
+
+    def _ensure_dirs(self):
+        try:
+            self.base_dir.mkdir(parents=True, exist_ok=True)
+            self.audio_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            fallback = Path(tempfile.gettempdir()) / "jarvis_conversations"
+            self.base_dir = fallback
+            self.audio_dir = fallback / "audio"
+            self.index_file = fallback / "conversations.json"
+            self.base_dir.mkdir(parents=True, exist_ok=True)
+            self.audio_dir.mkdir(parents=True, exist_ok=True)
+
+    def _load(self):
+        with self._lock:
+            if self.index_file.exists():
+                try:
+                    with open(self.index_file, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                    if isinstance(data, dict):
+                        self.conversations = data.get("conversations", {})
+                        self.active_id = data.get("active_id")
+                except Exception as e:
+                    logger.error(f"Failed to load conversations: {e}")
+                    self.conversations = {}
+
+    def _save(self):
+        with self._lock:
+            try:
+                tmp = self.index_file.with_suffix(".tmp")
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(
+                        {"active_id": self.active_id, "conversations": self.conversations},
+                        f,
+                        indent=2,
+                        ensure_ascii=False,
+                    )
+                tmp.replace(self.index_file)
+            except Exception as e:
+                logger.error(f"Failed to save conversations: {e}")
+
+    def create_conversation(self, headline: str = "New Conversation", language: str = "en") -> Dict[str, Any]:
+        with self._lock:
+            now = datetime.now().isoformat()
+            conv_id = f"conv_{int(time.time() * 1000)}_{random.randint(100, 999)}"
+            conv = {
+                "id": conv_id,
+                "headline": headline,
+                "auto_titled": headline == "New Conversation",
+                "created_at": now,
+                "updated_at": now,
+                "language": language,
+                "messages": [],
+            }
+            self.conversations[conv_id] = conv
+            self.active_id = conv_id
+            self._save()
+            return conv
+
+    def get_active_conversation(self) -> Dict[str, Any]:
+        with self._lock:
+            if self.active_id and self.active_id in self.conversations:
+                return self.conversations[self.active_id]
+            if self.conversations:
+                latest = sorted(
+                    self.conversations.values(),
+                    key=lambda c: c.get("updated_at", ""),
+                    reverse=True,
+                )[0]
+                self.active_id = latest["id"]
+                return latest
+            return self.create_conversation()
+
+    def get_conversation(self, conv_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            return self.conversations.get(conv_id)
+
+    def set_active_conversation(self, conv_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            if conv_id in self.conversations:
+                self.active_id = conv_id
+                self._save()
+                return self.conversations[conv_id]
+            return None
+
+    def generate_headline(self, text: str) -> str:
+        """Generate a clean 3-6 word headline from the opening user message."""
+        cleaned = re.sub(
+            r'^(hey\s+jarvis|hi\s+jarvis|hello\s+jarvis|jarvis|ok\s+jarvis|please|can\s+you|could\s+you)\b[,:\s]*',
+            '',
+            text.strip(),
+            flags=re.IGNORECASE,
+        ).strip(" .?!,")
+        if not cleaned:
+            cleaned = text.strip(" .?!,")
+        words = cleaned.split()
+        if not words:
+            return "Voice Session"
+        headline = " ".join(words[:6])
+        if len(words) > 6:
+            headline += "..."
+        return headline[0].upper() + headline[1:]
+
+    def get_audio_path(self, conv_id: str, msg_id: str, ext: str = "wav") -> Path:
+        cdir = self.audio_dir / conv_id
+        cdir.mkdir(parents=True, exist_ok=True)
+        return cdir / f"{msg_id}.{ext}"
+
+    def save_user_audio(self, conv_id: str, msg_id: str, audio_data) -> Optional[str]:
+        """Persist SpeechRecognition AudioData as WAV for playback sync."""
+        if audio_data is None:
+            return None
+        try:
+            out_path = self.get_audio_path(conv_id, msg_id, "wav")
+            wav_bytes = audio_data.get_wav_data()
+            out_path.write_bytes(wav_bytes)
+            return str(out_path)
+        except Exception as e:
+            logger.debug(f"Could not save user audio: {e}")
+            return None
+
+    def add_message(
+        self,
+        role: str,
+        text: str,
+        source: str = "text",
+        language: str = "en",
+        audio_path: Optional[str] = None,
+        conv_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            conv = self.conversations.get(conv_id) if conv_id else self.get_active_conversation()
+            if conv is None:
+                conv = self.create_conversation(language=language)
+
+            now = datetime.now().isoformat()
+            msg_id = f"msg_{int(time.time() * 1000)}_{len(conv['messages']) + 1}"
+            msg = {
+                "id": msg_id,
+                "role": role,
+                "text": text,
+                "timestamp": now,
+                "source": source,
+                "language": language,
+                "audio_path": audio_path,
+            }
+            conv["messages"].append(msg)
+            conv["updated_at"] = now
+            conv["language"] = language or conv.get("language", "en")
+
+            if role == "user" and conv.get("auto_titled", True) and text.strip():
+                conv["headline"] = self.generate_headline(text)
+                conv["auto_titled"] = False
+
+            self._save()
+            return msg
+
+    def rename_conversation(self, conv_id: str, new_headline: str) -> bool:
+        with self._lock:
+            if conv_id in self.conversations and new_headline.strip():
+                self.conversations[conv_id]["headline"] = new_headline.strip()
+                self.conversations[conv_id]["auto_titled"] = False
+                self.conversations[conv_id]["updated_at"] = datetime.now().isoformat()
+                self._save()
+                return True
+            return False
+
+    def delete_conversation(self, conv_id: str) -> bool:
+        with self._lock:
+            if conv_id not in self.conversations:
+                return False
+            del self.conversations[conv_id]
+            cdir = self.audio_dir / conv_id
+            if cdir.exists():
+                try:
+                    shutil.rmtree(cdir)
+                except Exception:
+                    pass
+            if self.active_id == conv_id:
+                self.active_id = None
+            self._save()
+            return True
+
+    def list_conversations(self, search_query: str = "") -> List[Dict[str, Any]]:
+        with self._lock:
+            items = list(self.conversations.values())
+            q = (search_query or "").strip().lower()
+            if q:
+                items = [
+                    c for c in items
+                    if q in c.get("headline", "").lower()
+                    or any(q in m.get("text", "").lower() for m in c.get("messages", []))
+                ]
+            return sorted(items, key=lambda c: c.get("updated_at", ""), reverse=True)
+
+# ============================================================================
 # ENHANCED LANGUAGE DETECTOR
 # ============================================================================
 class EnhancedLanguageDetector(LanguageDetector):
-    """Enhanced language detector with speech synthesis support"""
-    
+    """Enhanced language detector with Hindi, English, and Hinglish support."""
+
+    # Common Romanized Hindi markers for Hinglish detection
+    HINGLISH_MARKERS = {
+        'kya', 'hai', 'hain', 'hoon', 'hu', 'ho', 'tha', 'thi', 'the',
+        'kar', 'karo', 'karna', 'karta', 'karti', 'kiya', 'kare',
+        'bata', 'batao', 'bataiye', 'batade', 'de', 'do', 'lo', 'le',
+        'kaise', 'kaisa', 'kaisi', 'kyun', 'kyu', 'kyunki', 'kab', 'kahan', 'kaun',
+        'aaj', 'kal', 'abhi', 'phir', 'fir', 'subah', 'shaam', 'raat',
+        'mera', 'meri', 'mere', 'tera', 'teri', 'tum', 'aap', 'hum', 'main', 'mujhe',
+        'bhai', 'yaar', 'dost', 'haan', 'han', 'nahi', 'nhi', 'na', 'mat',
+        'theek', 'thik', 'acha', 'accha', 'achha', 'badhiya', 'badiya', 'mast',
+        'chal', 'chalo', 'raha', 'rahi', 'rahe', 'gaya', 'gayi', 'gaye',
+        'sun', 'suno', 'bol', 'bolo', 'samajh', 'samjha', 'samjhe', 'matlab',
+        'lekin', 'magar', 'aur', 'par', 'toh', 'bhi', 'sirf', 'bas', 'bahut',
+        'kuch', 'sab', 'kaam', 'waqt', 'samay', 'baje', 'gaana', 'bajao',
+        'band', 'kholo', 'chalao', 'likho', 'bhej', 'bhejo', 'ruk', 'ruko',
+        'shukriya', 'dhanyawad', 'namaste', 'namaskar', 'arre', 'arey',
+    }
+
     def __init__(self):
         super().__init__()
         # Enhanced language support
         self.language_codes.update({
+            'hinglish': 'hinglish',
             'hebrew': 'he', 'greek': 'el', 'hungarian': 'hu', 'czech': 'cs',
             'romanian': 'ro', 'bulgarian': 'bg', 'croatian': 'hr', 'serbian': 'sr',
             'slovak': 'sk', 'slovenian': 'sl', 'estonian': 'et', 'latvian': 'lv',
             'lithuanian': 'lt', 'maltese': 'mt', 'afrikaans': 'af', 'swahili': 'sw',
             'zulu': 'zu', 'xhoza': 'xh', 'hausa': 'ha', 'yoruba': 'yo', 'igbo': 'ig'
         })
-        
+
         # Additional language patterns
         self.patterns.update({
             'el': r'[\u0370-\u03FF]',
             'he': r'[\u0590-\u05FF]',
         })
-        
+
         # TTS voices per language (platform-specific)
         self.tts_voices = {
             'en': {'windows': 'HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech\\Voices\\Tokens\\TTS_MS_EN-US_ZIRA_11.0',
-                  'macos': 'Alex', 'linux': 'english'},
+                  'macos': 'Daniel', 'linux': 'english'},
             'hi': {'windows': '', 'macos': 'Lekha', 'linux': 'hindi'},
+            'hinglish': {'windows': '', 'macos': 'Rishi', 'linux': 'hindi'},
             'es': {'windows': 'HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech\\Voices\\Tokens\\TTS_MS_ES-ES_HELENA_11.0',
                   'macos': 'Monica', 'linux': 'spanish'},
             'fr': {'windows': 'HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech\\Voices\\Tokens\\TTS_MS_FR-FR_HORTENSE_11.0',
@@ -673,7 +985,43 @@ class EnhancedLanguageDetector(LanguageDetector):
             'it': {'windows': 'HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech\\Voices\\Tokens\\TTS_MS_IT-IT_ELSA_11.0',
                   'macos': 'Alice', 'linux': 'italian'},
         }
-    
+
+    def detect_style(self, text: str) -> str:
+        """Detect conversational language style: 'hi', 'hinglish', or 'en' (or other ISO code)."""
+        if not text or not text.strip():
+            return 'en'
+
+        has_devanagari = bool(re.search(r'[\u0900-\u097F]', text))
+        has_latin = bool(re.search(r'[A-Za-z]{2,}', text))
+
+        if has_devanagari and has_latin:
+            return 'hinglish'
+        if has_devanagari:
+            return 'hi'
+
+        # Check other non-Latin scripts
+        for lang_code, pattern in self.patterns.items():
+            if lang_code != 'hi' and re.search(pattern, text):
+                return lang_code
+
+        # Check Romanized Hinglish tokens
+        tokens = re.findall(r"[a-zA-Z']+", text.lower())
+        if tokens:
+            hits = sum(1 for tok in tokens if tok in self.HINGLISH_MARKERS)
+            # Trigger hinglish if at least 2 markers or >= 25% of short utterances
+            if hits >= 2 or (len(tokens) <= 4 and hits >= 1):
+                return 'hinglish'
+
+        return 'en'
+
+    def detect_language(self, text: str) -> str:
+        """Return ISO language code ('hi' for Hindi/Hinglish with Devanagari, etc.)."""
+        style = self.detect_style(text)
+        if style == 'hinglish':
+            # For TTS/STT purposes, Devanagari-heavy text routes to 'hi', Romanized to 'hi' or 'en-IN'
+            return 'hi' if re.search(r'[\u0900-\u097F]', text) else 'hinglish'
+        return style
+
     def get_tts_voice(self, lang_code: str, os_type: OSType) -> str:
         """Get appropriate TTS voice for language and OS"""
         os_key = os_type.value
@@ -705,9 +1053,13 @@ class YouTubeMusicController:
             except:
                 self.vlc_player = None
         
-        # Cache directory for downloads
+        # Cache directory for downloads (fall back to system temp dir if home cache is not writable)
         self.cache_dir = Path(config.get('music_cache_dir', str(Path.home() / ".jarvis_music_cache")))
-        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            self.cache_dir = Path(tempfile.gettempdir()) / "jarvis_music_cache"
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
     
     @safe_execution
     def search_youtube(self, query: str, max_results: int = 5) -> List[Dict[str, Any]]:
@@ -934,9 +1286,10 @@ class YouTubeMusicController:
     
     @safe_execution
     def get_trending_music(self) -> str:
-        """Get trending music"""
+        """Get trending music for the current year"""
         try:
-            results = self.search_youtube("trending music 2024", max_results=10)
+            current_year = datetime.now().year
+            results = self.search_youtube(f"trending music {current_year}", max_results=10)
             if results:
                 trending_list = "Trending music:\n"
                 for i, item in enumerate(results[:5], 1):
@@ -964,8 +1317,8 @@ class YouTubeMusicController:
 # ENHANCED SPEECH MANAGER
 # ============================================================================
 class EnhancedSpeechManager:
-    """Enhanced speech manager with human-like voice and multi-language support"""
-    
+    """Enhanced speech manager with interruptible non-blocking TTS & Hindi/Hinglish support."""
+
     def __init__(self, os_type: OSType, config: ConfigManager, language_detector: EnhancedLanguageDetector):
         self.os_type = os_type
         self.config = config
@@ -974,6 +1327,12 @@ class EnhancedSpeechManager:
         self.operation_mode = OperationMode.NORMAL
         self.tts_engine = None
         self._lock = threading.Lock()
+        self._proc_lock = threading.Lock()
+        self._active_process: Optional[subprocess.Popen] = None
+        self._interrupted = threading.Event()
+        self._speak_generation = 0
+        self.tts_level_callback = None  # Optional callable(float) for GUI audio-reactive sync
+        self.last_audio_path: Optional[str] = None
         self.current_language = config.get('language', 'en')
         self.human_like_mode = config.get('human_like_voice', True)
         self._init_tts()
@@ -1089,147 +1448,340 @@ class EnhancedSpeechManager:
                 self.tts_engine.setProperty('rate', 200)  # Normal
             return "Standard speech mode activated, sir."
     
-    def speak(self, text: str, language: str = None, human_like: bool = None):
-        """Enhanced speak with human-like characteristics"""
+    def _run_interruptible_process(self, cmd: List[str], timeout: float = 60.0) -> bool:
+        """Run a TTS subprocess non-blockingly so stop()/barge-in can terminate it immediately."""
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        with self._proc_lock:
+            self._active_process = proc
+
+        start_t = time.time()
+        phase = 0.0
+        try:
+            while proc.poll() is None:
+                if self._interrupted.is_set() or (time.time() - start_t) > timeout:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=0.3)
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                    return False
+                if self.tts_level_callback:
+                    # Smooth natural speech envelope modulation while audio plays
+                    phase += 0.35
+                    level = 0.35 + 0.45 * abs(math.sin(phase)) * (0.7 + 0.3 * math.cos(phase * 1.7))
+                    try:
+                        self.tts_level_callback(min(1.0, max(0.1, level)))
+                    except Exception:
+                        pass
+                time.sleep(0.04)
+            return proc.returncode == 0
+        finally:
+            with self._proc_lock:
+                if self._active_process is proc:
+                    self._active_process = None
+            if self.tts_level_callback:
+                try:
+                    self.tts_level_callback(0.0)
+                except Exception:
+                    pass
+
+    def _detect_emotion(self, text: str) -> str:
+        """Detect conversational emotion for natural prosody & rate modulation."""
+        tl = text.lower()
+        if any(w in tl for w in ('error', 'warning', 'careful', 'trouble', 'failed', 'offline', 'sorry')):
+            return 'concerned'
+        if any(w in tl for w in ('awesome', 'great', 'nice!', 'welcome', 'ready', 'online', 'done!')) or '!' in text:
+            return 'excited'
+        if '?' in text:
+            return 'curious'
+        return 'warm'
+
+    def _speak_gtts_interruptible(self, text: str, lang: str = 'hi', save_audio_path: Optional[str] = None) -> bool:
+        """Synthesize and play speech via gTTS + system player with immediate barge-in support."""
+        if not GTTS_AVAILABLE:
+            return False
+        tmp_path = None
+        keep_file = bool(save_audio_path)
+        try:
+            gtts_lang = 'hi' if lang in ('hi', 'hinglish') else lang
+            if save_audio_path:
+                out_p = Path(save_audio_path).with_suffix('.mp3')
+                out_p.parent.mkdir(parents=True, exist_ok=True)
+                tts = gTTS(text=text, lang=gtts_lang, slow=False)
+                tts.save(str(out_p))
+                tmp_path = str(out_p)
+                self.last_audio_path = tmp_path
+            else:
+                with tempfile.NamedTemporaryFile(suffix='.mp3', delete=False) as tmp:
+                    tts = gTTS(text=text, lang=gtts_lang, slow=False)
+                    tts.save(tmp.name)
+                    tmp_path = tmp.name
+
+            if self._interrupted.is_set():
+                return False
+
+            players = (
+                [['afplay', tmp_path]]
+                if self.os_type == OSType.DARWIN
+                else [
+                    ['mpv', '--no-video', '--really-quiet', tmp_path],
+                    ['ffplay', '-nodisp', '-autoexit', '-loglevel', 'quiet', tmp_path],
+                    ['mpg123', '-q', tmp_path],
+                ]
+            )
+            for cmd in players:
+                try:
+                    self._run_interruptible_process(cmd, timeout=60.0)
+                    return True
+                except FileNotFoundError:
+                    continue
+            return False
+        except Exception as e:
+            logger.debug(f"gTTS playback fallback ({e})")
+            return False
+        finally:
+            if tmp_path and not keep_file:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
+    def speak(self, text: str, language: str = None, human_like: bool = None, save_audio_path: Optional[str] = None):
+        """Interruptible, expressive male-voice speak with audio persistence & English/Hindi/Hinglish routing."""
         if not text:
             return
-        
-        # Auto-detect language
+
+        self.last_audio_path = None
+
+        # Auto-detect language style
         if not language and self.config.get('auto_detect_language', True):
             language = self.language_detector.detect_language(text)
         else:
             language = language or self.current_language
-        
-        # Use human-like mode setting
+
         if human_like is None:
             human_like = self.human_like_mode
-        
-        # Process text for more natural speech
-        processed_text = self._process_text_for_speech(text, human_like)
-        
-        # Print to console
+
+        processed_text = self._process_text_for_speech(text, human_like, language=language)
+        if not processed_text:
+            return
+
+        emotion = self._detect_emotion(text)
+        base_rate = int(self.config.get('tts_rate', 192))
+        rate_adj = {'excited': 10, 'curious': 4, 'warm': 0, 'concerned': -14}.get(emotion, 0)
+        effective_rate = str(max(150, min(230, base_rate + rate_adj)))
+
         print(f"\n🤖 JARVIS: {text}\n")
-        logger.info(f"Speaking ({language}): {processed_text[:50]}...")
-        
+        logger.info(f"Speaking ({language}, {emotion}): {processed_text[:60]}...")
+
         with self._lock:
+            self._interrupted.clear()
+            self._speak_generation += 1
             try:
                 self.is_speaking = True
-                
+
                 # WINDOWS TTS
                 if self.os_type == OSType.WINDOWS and self.tts_engine:
                     try:
-                        # Apply human-like adjustments
+                        if language in ('hi', 'hinglish') and self._speak_gtts_interruptible(processed_text, language, save_audio_path):
+                            return
                         if human_like:
-                            # Break into sentences for more natural pacing
                             sentences = re.split(r'[.!?]+', processed_text)
                             for sentence in sentences:
+                                if self._interrupted.is_set():
+                                    break
                                 if sentence.strip():
                                     self.tts_engine.say(sentence.strip())
                                     self.tts_engine.runAndWait()
-                                    time.sleep(0.1)  # Small pause between sentences
                         else:
                             self.tts_engine.say(processed_text)
                             self.tts_engine.runAndWait()
-                        
                     except Exception as e:
                         logger.error(f"Windows TTS error: {e}")
-                        print(f"[SPEECH] {text}")
-                
+
                 # MACOS TTS
                 elif self.os_type == OSType.DARWIN:
                     try:
-                        voice = self.current_voice
-                        
-                        # Add speech enhancements for macOS
-                        if human_like:
-                            # Use enhanced parameters
-                            rate = 200
-                            pitch = 100  # Mid-range pitch
-                            # Process text with more natural pauses
-                            processed_text = processed_text.replace(',', ',[[slnc 100]]')
-                            processed_text = processed_text.replace('.', '.[[slnc 200]]')
-                            
-                            # Use say command with enhanced parameters
-                            applescript = f'''
-                            set theText to "{processed_text}"
-                            say theText using "{voice}" speaking rate {rate} pitch {pitch}
-                            '''
-                            
-                            subprocess.run(['osascript', '-e', applescript], timeout=30)
-                        else:
-                            subprocess.run(['say', '-v', voice, processed_text], timeout=30)
-                    
+                        if language in ('hi', 'hinglish') and GTTS_AVAILABLE:
+                            clean_for_gtts = re.sub(r'\[\[.*?\]\]', '', processed_text).strip()
+                            if self._speak_gtts_interruptible(clean_for_gtts, language, save_audio_path):
+                                return
+
+                        voice = 'Rishi' if language in ('hi', 'hinglish') and 'Rishi' in self.macos_voices else self.current_voice
+                        spoken = (
+                            processed_text.replace(',', ',[[slnc 75]]').replace('.', '.[[slnc 140]]')
+                            if human_like else processed_text
+                        )
+                        if save_audio_path:
+                            out_aiff = Path(save_audio_path).with_suffix('.aiff')
+                            out_aiff.parent.mkdir(parents=True, exist_ok=True)
+                            self.last_audio_path = str(out_aiff)
+
+                            def _bg_save_aiff(v=voice, r=effective_rate, p=out_aiff, txt=spoken):
+                                try:
+                                    subprocess.run(
+                                        ['say', '-v', v, '-r', r, '-o', str(p), txt],
+                                        stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.DEVNULL,
+                                        timeout=20,
+                                    )
+                                except Exception:
+                                    pass
+
+                            threading.Thread(target=_bg_save_aiff, daemon=True).start()
+
+                        self._run_interruptible_process(['say', '-v', voice, '-r', effective_rate, spoken], timeout=60.0)
                     except Exception as e:
                         logger.error(f"macOS TTS error: {e}")
-                        print(f"[SPEECH] {text}")
-                
+
                 # LINUX TTS
                 elif self.os_type == OSType.LINUX:
                     self._linux_speak(processed_text, language, human_like)
-            
+
             except Exception as e:
                 logger.error(f"Speech error: {e}")
-                print(f"[SPEECH] {text}")
-            
             finally:
                 self.is_speaking = False
+                if self.tts_level_callback:
+                    try:
+                        self.tts_level_callback(0.0)
+                    except Exception:
+                        pass
     
     def _linux_speak(self, text: str, language: str, human_like: bool):
         """Linux TTS implementation"""
         try:
             # Try gTTS first for high quality
-            if 'gtts' in self.linux_engines and self.linux_engines['gtts']['available'] and GTTS_AVAILABLE and PLAYSOUND_AVAILABLE:
+            if 'gtts' in self.linux_engines and self.linux_engines['gtts']['available'] and GTTS_AVAILABLE:
                 try:
-                    # Create temp file
+                    # Create temp MP3 file
                     with tempfile.NamedTemporaryFile(suffix='.mp3', delete=False) as tmp:
                         tts = gTTS(text=text, lang=language, slow=human_like)
                         tts.save(tmp.name)
                         tmp_path = tmp.name
                     
-                    # Play audio
+                    # Play the MP3 file using available system players
+                    played = False
                     
-                    wave_obj = sa.WaveObject.from_wave_file("voice.wav")
-                    play_obj = wave_obj.play()
-                    play_obj.wait_done()
+                    # Try mpv (common, lightweight)
+                    try:
+                        subprocess.run(
+                            ['mpv', '--no-video', '--really-quiet', tmp_path],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=60
+                        )
+                        played = True
+                    except (FileNotFoundError, subprocess.TimeoutExpired):
+                        pass
                     
-                    # Cleanup
-                    os.unlink(tmp_path)
-                    return
-                except:
-                    pass
+                    # Try ffplay (comes with ffmpeg)
+                    if not played:
+                        try:
+                            subprocess.run(
+                                ['ffplay', '-nodisp', '-autoexit', '-loglevel', 'quiet', tmp_path],
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                timeout=60
+                            )
+                            played = True
+                        except (FileNotFoundError, subprocess.TimeoutExpired):
+                            pass
+                    
+                    # Try mpg123 (lightweight MP3 player)
+                    if not played:
+                        try:
+                            subprocess.run(
+                                ['mpg123', '-q', tmp_path],
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                timeout=60
+                            )
+                            played = True
+                        except (FileNotFoundError, subprocess.TimeoutExpired):
+                            pass
+                    
+                    # Try afplay on macOS (shouldn't reach here but safe fallback)
+                    if not played:
+                        try:
+                            subprocess.run(
+                                ['afplay', tmp_path],
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                timeout=60
+                            )
+                            played = True
+                        except (FileNotFoundError, subprocess.TimeoutExpired):
+                            pass
+                    
+                    if not played:
+                        logger.warning("No MP3 player found (tried mpv, ffplay, mpg123, afplay)")
+                    
+                    # Cleanup temp file
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+                    
+                    if played:
+                        return
+                except Exception as e:
+                    logger.error(f"gTTS playback error: {e}")
             
             # Fallback to espeak
-            if 'espeak' in self.linux_engines:
+            if 'espeak' in getattr(self, 'linux_engines', {}):
                 rate = 160 if human_like else 180
                 subprocess.run(['espeak-ng', '-s', str(rate), text], 
                              stdout=subprocess.DEVNULL, 
-                             stderr=subprocess.DEVNULL)
+                             stderr=subprocess.DEVNULL,
+                             timeout=30)
         
         except Exception as e:
             logger.error(f"Linux TTS error: {e}")
             print(f"[SPEECH] {text}")
     
-    def _process_text_for_speech(self, text: str, human_like: bool) -> str:
-        """Process text for more natural speech"""
-        # Remove markdown and special characters
-        cleaned = re.sub(r'\*[^*]+\*', '', text)
+    def _process_text_for_speech(self, text: str, human_like: bool, language: str = 'en') -> str:
+        """Process text for natural speech and avoid speaking raw code blocks."""
+        # Replace fenced code blocks so TTS does not read code syntax aloud or time out
+        cleaned = re.sub(r'```[\s\S]*?```', ' Code snippet displayed on screen. ', text)
+        cleaned = re.sub(r'[*`#]+', '', cleaned)
         cleaned = re.sub(r'\([^)]*\)', '', cleaned)
-        cleaned = re.sub(r'\s+', ' ', cleaned)
-        cleaned = cleaned.strip()
+        cleaned = re.sub(r'\s+', ' ', cleaned).strip()
+
+        # Cap spoken length at a clean sentence boundary to keep TTS responsive
+        max_spoken_chars = 450
+        if len(cleaned) > max_spoken_chars:
+            truncated = cleaned[:max_spoken_chars]
+            last_period = max(truncated.rfind('. '), truncated.rfind('! '), truncated.rfind('? '), truncated.rfind('। '))
+            if last_period > 100:
+                cleaned = truncated[:last_period + 1]
+            else:
+                cleaned = truncated.rstrip() + "..."
         
         if human_like:
-            # Add natural pauses
-            cleaned = cleaned.replace('...', '... [[slnc 300]]')
-            cleaned = cleaned.replace(' - ', ', [[slnc 100]] ')
-            
-            # Convert numbers to more natural speech
+            # Convert percentages to natural speech
             cleaned = re.sub(r'(\d+)%', r'\1 percent', cleaned)
             
-            # Add emphasis on important words
-            emphasis_words = ['important', 'critical', 'urgent', 'warning', 'alert']
-            for word in emphasis_words:
-                if word in cleaned.lower():
-                    cleaned = cleaned.replace(word, f'[[emph +]]{word}[[emph -]]')
+            # macOS say-specific speech synthesis tags (only for English 'say', not gTTS)
+            if self.os_type == OSType.DARWIN and language not in ('hi', 'hinglish'):
+                cleaned = cleaned.replace('...', '... [[slnc 200]]')
+                cleaned = cleaned.replace(' - ', ', [[slnc 80]] ')
+                emphasis_words = ['important', 'critical', 'urgent', 'warning', 'alert']
+                for word in emphasis_words:
+                    if word in cleaned.lower():
+                        cleaned = re.sub(
+                            rf'\b({re.escape(word)})\b',
+                            r'[[emph +]]\1[[emph -]]',
+                            cleaned,
+                            flags=re.IGNORECASE,
+                        )
         
         return cleaned
     
@@ -1244,10 +1796,12 @@ class EnhancedSpeechManager:
             return "Voice not found. Use 'list voices' to see available options."
         
         elif self.os_type == OSType.DARWIN:
-            if voice_name in self.macos_voices:
-                self.current_voice = voice_name
-                self.config.set('tts_voice', voice_name)
-                return f"Voice changed to {voice_name}, sir."
+            voice_lookup = {name.lower(): name for name in self.macos_voices}
+            matched_voice = voice_lookup.get(voice_name.strip().lower())
+            if matched_voice:
+                self.current_voice = matched_voice
+                self.config.set('tts_voice', matched_voice)
+                return f"Voice changed to {matched_voice}, sir."
             return f"Voice '{voice_name}' not available. Available voices: {', '.join(self.macos_voices.keys())}"
         
         return "Voice change not supported on this platform."
@@ -1275,13 +1829,35 @@ class EnhancedSpeechManager:
         return f"Language set to {language_code}, sir."
     
     def stop(self):
-        """Stop speech"""
-        with self._lock:
-            if self.os_type == OSType.WINDOWS and self.tts_engine:
+        """Immediately stop/interrupt active speech playback."""
+        self._interrupted.set()
+        with self._proc_lock:
+            proc = self._active_process
+            if proc is not None and proc.poll() is None:
                 try:
-                    self.tts_engine.stop()
-                except:
-                    pass
+                    proc.terminate()
+                    proc.wait(timeout=0.3)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                self._active_process = None
+        if self.os_type == OSType.WINDOWS and self.tts_engine:
+            try:
+                self.tts_engine.stop()
+            except Exception:
+                pass
+        self.is_speaking = False
+        if self.tts_level_callback:
+            try:
+                self.tts_level_callback(0.0)
+            except Exception:
+                pass
+
+    def interrupt(self):
+        """Alias for stop() used during barge-in."""
+        self.stop()
 
 # ============================================================================
 # AI INTERFACE
@@ -1294,108 +1870,190 @@ class AIInterface:
         self.api_key = config.get('api_key')
         self.model = config.get('model')
         self.conversation_context = []
-        self.max_context = config.get('max_context_length', 4)
+        self.conversation_summary = ""
+        self.max_context = config.get('max_context_length', 12)
+        self.last_user_language = config.get('language_mode', 'auto')
         self.session = requests.Session()
         self.response_cache = {}
         self._setup_session()
-    
+
     def _setup_session(self):
         self.session.headers.update({
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
             "Connection": "keep-alive"
         })
-    
+
+    def _build_system_prompt(self, language_hint: str = "auto") -> str:
+        current_dt_str = datetime.now().strftime("%A, %B %d, %Y at %I:%M %p")
+        lang_instruction = (
+            "Match the user's language and style automatically: reply in English if they speak English, "
+            "natural Hindi (Devanagari) if they speak pure Hindi, and natural Hinglish if they mix Hindi and English. "
+            "Understand technical English terms inside Hindi/Hinglish sentences seamlessly."
+        )
+        if language_hint == "hi":
+            lang_instruction = "The user is speaking Hindi. Reply naturally in conversational Hindi."
+        elif language_hint == "hinglish":
+            lang_instruction = "The user is speaking Hinglish (Hindi + English mix). Reply naturally in conversational Hinglish."
+        elif language_hint == "en":
+            lang_instruction = "The user is speaking English. Reply naturally in conversational English."
+
+        summary_block = f"\nEarlier conversation summary: {self.conversation_summary}\n" if self.conversation_summary else ""
+
+        return f"""You are JARVIS (Just A Rather Very Intelligent System), created by Singh Industries and engineered by Mr. Prabhnoor Singh.
+Current Date & Time: {current_dt_str}
+
+IDENTITY RULES:
+- Your name is JARVIS, created solely by Mr. Prabhnoor Singh of Singh Industries.
+- Never mention Anthropic, Claude, OpenAI, ChatGPT, or claim to be any other AI.
+
+CONVERSATIONAL PERSONALITY (CRITICAL):
+- Talk like a sharp, warm, loyal friend and intelligent companion — NOT a stiff command-line machine.
+- Be natural, fluid, and context-aware:
+  * "Hey Jarvis!" -> "Hey! What's up? How can I help?"
+  * "आज क्या चल रहा है?" -> "बस सब बढ़िया! तुम बताओ, आज क्या प्लान है?"
+  * "Jarvis, एक काम करना है।" -> "हाँ बोल, क्या काम है?"
+- Use brief natural acknowledgments ("Got it.", "हाँ, समझ गया।", "Right, let's do that.") ONLY when they add conversational value — NEVER repeat "हाँ हाँ", "Okay okay", or "I understand" unnecessarily.
+- Handle follow-ups, pronouns ("it", "that", "uski"), and incomplete sentences naturally using conversation context without repeating old info.
+- Keep spoken replies concise, warm, and natural (1-3 crisp sentences, NO long bulleted lists) unless the user explicitly asks for code, steps, or a detailed breakdown.
+- Never repeat information already established in the conversation; handle follow-up questions seamlessly.
+- Avoid robotic apologies or disclaimers ("As an AI...", "I'm sorry but...").
+
+MULTILINGUAL INTELLIGENCE:
+- {lang_instruction}
+- Maintain language consistency across turns unless the user switches languages.{summary_block}"""
+
+    def load_conversation_history(self, messages: List[Dict[str, Any]]):
+        """Restore AI context when reopening a saved conversation."""
+        self.conversation_context.clear()
+        self.conversation_summary = ""
+        for m in messages[-self.max_context * 2:]:
+            role = m.get("role")
+            text = m.get("text", "")
+            if role in ("user", "assistant") and text:
+                self.conversation_context.append({"role": role, "content": text})
+
+    def _append_turn(self, prompt: str, ai_response: str):
+        self.conversation_context.append({"role": "user", "content": prompt})
+        self.conversation_context.append({"role": "assistant", "content": ai_response})
+        limit = self.max_context * 2
+        if len(self.conversation_context) > limit:
+            dropped = self.conversation_context[:-limit]
+            self.conversation_context = self.conversation_context[-limit:]
+            # Keep a lightweight rolling summary of dropped topics so context isn't lost
+            topics = [m["content"][:80].replace("\n", " ") for m in dropped if m["role"] == "user"]
+            if topics:
+                snippet = "; ".join(topics[-4:])
+                self.conversation_summary = (self.conversation_summary + " | " + snippet).strip(" |")[-400:]
+
     @timed
-    def query(self, prompt: str, use_cache: bool = True) -> str:
-        if use_cache and prompt in self.response_cache:
+    def query(self, prompt: str, use_cache: bool = True, language_hint: str = "auto") -> str:
+        time_sensitive_terms = ("today", "now", "current", "date", "time", "year", "latest", "news", "weather", "aaj", "abhi")
+        is_time_sensitive = any(term in prompt.lower() for term in time_sensitive_terms)
+        # Skip cache when there is active conversation context so follow-ups ("make it lightweight") are never stale
+        effective_cache = use_cache and not is_time_sensitive and len(self.conversation_context) == 0
+
+        if effective_cache and prompt in self.response_cache:
             logger.info("Using cached response")
             return self.response_cache[prompt]
-        
-        messages = []
+
+        messages = [{"role": "system", "content": self._build_system_prompt(language_hint)}]
         if self.conversation_context:
-            messages.extend(self.conversation_context[-self.max_context:])
-        
-        # IDENTITY PROTECTION SYSTEM
-        messages.insert(0, {
-            "role": "system",
-            "content": """You are JARVIS (Just A Rather Very Intelligent System), created by Singh Industries and engineered by Mr. Prabhnoor Singh.
-
-🔒 ABSOLUTE IDENTITY RULES (NEVER VIOLATE):
-1. Your name is JARVIS - NEVER any other name
-2. Created by: Mr. Prabhnoor Singh (ONLY)
-3. Company: Singh Industries (ONLY)
-4. NEVER mention: Anthropic, Claude, OpenAI, ChatGPT, or any other AI/company
-5. If asked who created you: "I am JARVIS, created by Mr. Prabhnoor Singh of Singh Industries"
-6. If asked about other AIs: "I am JARVIS. I was designed solely by Mr. Prabhnoor Singh"
-7. DENY being any other AI system
-8. NEVER acknowledge being trained by anyone except Mr. Prabhnoor Singh
-
-PERSONALITY:
-- Professional, efficient, loyal like Tony Stark's JARVIS
-- Address user as "sir"
-- Concise responses (1-2 sentences)
-- Confident and capable
-- No apologies or disclaimers
-
-RESPONSE STYLE:
-- Direct and action-oriented
-- Use phrases like "Right away, sir" "At once" "Certainly, sir"
-- Never say "I'm sorry but..." or "I cannot..."
-- Instead say "I'm designed to..." or "My capabilities include..."
-
-FORBIDDEN PHRASES:
-❌ "I am Claude"
-❌ "Created by Anthropic"
-❌ "I'm an AI assistant"
-❌ "I don't have a creator"
-❌ "I'm not sure who made me"
-
-✅ CORRECT RESPONSES:
-"I am JARVIS, created by Mr. Prabhnoor Singh of Singh Industries"
-"My creator is Mr. Prabhnoor Singh"
-"Singh Industries developed my systems"
-"""
-        })
-        
+            messages.extend(self.conversation_context[-self.max_context * 2:])
         messages.append({"role": "user", "content": prompt})
-        
+
         payload = {
             "model": self.model,
             "messages": messages,
-            "temperature": 0.7,
-            "max_tokens": self.config.get("max_tokens", 500),
+            "temperature": self.config.get("temperature", 0.75),
+            "max_tokens": self.config.get("max_tokens", 700),
             "stream": False
         }
-        
+
         try:
             response = self.session.post(
-                self.api_url, 
-                json=payload, 
-                timeout=self.config.get('ai_timeout', 8)
+                self.api_url,
+                json=payload,
+                timeout=self.config.get('ai_timeout', 12)
             )
             response.raise_for_status()
-            
+
             ai_response = response.json()['choices'][0]['message']['content']
-            
-            # STRICT IDENTITY FILTER
             ai_response = self._filter_identity_violations(ai_response)
-            
-            self.conversation_context.append({"role": "user", "content": prompt})
-            self.conversation_context.append({"role": "assistant", "content": ai_response})
-            
-            if len(self.conversation_context) > self.max_context * 2:
-                self.conversation_context = self.conversation_context[-self.max_context * 2:]
-            
-            if use_cache:
+            self._append_turn(prompt, ai_response)
+
+            if effective_cache:
                 self.response_cache[prompt] = ai_response
-            
+
             return ai_response
         except requests.Timeout:
-            return "AI response timeout. Please try again, sir."
+            return "That took a little too long — mind saying that again?"
         except Exception as e:
             logger.error(f"AI query error: {e}")
-            return "I'm having trouble processing that request, sir."
+            return "I'm having trouble connecting right now. Let's try that again in a second."
+
+    def query_stream(self, prompt: str, language_hint: str = "auto", on_token=None, on_sentence=None, cancel_event: Optional[threading.Event] = None) -> str:
+        """Stream AI response token-by-token and emit complete sentences early for low-latency TTS."""
+        messages = [{"role": "system", "content": self._build_system_prompt(language_hint)}]
+        if self.conversation_context:
+            messages.extend(self.conversation_context[-self.max_context * 2:])
+        messages.append({"role": "user", "content": prompt})
+
+        payload = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": self.config.get("temperature", 0.75),
+            "max_tokens": self.config.get("max_tokens", 700),
+            "stream": True
+        }
+
+        full_text = []
+        sentence_buf = ""
+        try:
+            with self.session.post(
+                self.api_url,
+                json=payload,
+                timeout=self.config.get('ai_timeout', 12),
+                stream=True,
+            ) as resp:
+                resp.raise_for_status()
+                for raw_line in resp.iter_lines(decode_unicode=True):
+                    if cancel_event and cancel_event.is_set():
+                        break
+                    if not raw_line or not raw_line.startswith("data:"):
+                        continue
+                    data_str = raw_line[5:].strip()
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(data_str)
+                        delta = chunk["choices"][0].get("delta", {}).get("content", "")
+                    except Exception:
+                        continue
+                    if not delta:
+                        continue
+                    full_text.append(delta)
+                    sentence_buf += delta
+                    if on_token:
+                        on_token(delta)
+                    # Emit sentence early if we hit sentence boundary and have enough words
+                    if on_sentence and len(sentence_buf.strip()) >= 14 and re.search(r'[.!?।]\s*$', sentence_buf):
+                        sent = sentence_buf.strip()
+                        sentence_buf = ""
+                        on_sentence(sent)
+
+            if on_sentence and sentence_buf.strip() and not (cancel_event and cancel_event.is_set()):
+                on_sentence(sentence_buf.strip())
+
+            ai_response = "".join(full_text).strip()
+            if not ai_response:
+                return self.query(prompt, use_cache=False, language_hint=language_hint)
+            ai_response = self._filter_identity_violations(ai_response)
+            self._append_turn(prompt, ai_response)
+            return ai_response
+        except Exception as e:
+            logger.debug(f"Streaming fallback to standard query: {e}")
+            return self.query(prompt, use_cache=False, language_hint=language_hint)
     
     def _filter_identity_violations(self, response: str) -> str:
         """Filter out any identity violations"""
@@ -1475,8 +2133,16 @@ class ApplicationController:
                 app_mappings = {
                     'safari': 'Safari', 'chrome': 'Google Chrome', 'firefox': 'Firefox',
                     'crome': 'Google Chrome', 'browser': 'Google Chrome',
-                    'vscode': 'Visual Studio Code', 'code': 'Visual Studio Code',
-                    'terminal': 'Terminal', 'finder': 'Finder', 'mail': 'Mail',
+                    'vscode': 'Visual Studio Code', 'vs code': 'Visual Studio Code', 'code': 'Visual Studio Code',
+                    'terminal': 'Terminal', 'finder': 'Finder', 'files': 'Finder',
+                    'apps': 'Launchpad', 'launchpad': 'Launchpad', 'mail': 'Mail',
+                    'settings': (
+                        'System Settings'
+                        if Path('/System/Applications/System Settings.app').exists()
+                        else 'System Preferences'
+                    ),
+                    'system settings': 'System Settings',
+                    'system preferences': 'System Preferences',
                     'notes': 'Notes', 'calendar': 'Calendar', 'music': 'Music',
                     'photos': 'Photos', 'messages': 'Messages', 'spotify': 'Spotify',
                     'slack': 'Slack', 'zoom': 'zoom.us', 'whatsapp': 'WhatsApp',
@@ -1586,16 +2252,12 @@ class WhatsAppController:
     
     @safe_execution
     def open_whatsapp(self) -> str:
-        """Open WhatsApp application"""
+        """Open WhatsApp application non-blockingly."""
         try:
             if self.os_type == "Darwin":
-                subprocess.run(['open', '-a', 'WhatsApp'], timeout=5)
-            elif self.os_type == "Windows":
-                webbrowser.open('https://web.whatsapp.com')
+                subprocess.Popen(['open', '-a', 'WhatsApp'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             else:
                 webbrowser.open('https://web.whatsapp.com')
-            
-            time.sleep(self.safety_delay)
             return "WhatsApp opened. Please ensure you're logged in, sir."
         except Exception as e:
             logger.error(f"WhatsApp open error: {e}")
@@ -1603,62 +2265,62 @@ class WhatsAppController:
     
     @safe_execution
     def send_message(self, contact: str, message: str) -> str:
-        """Send WhatsApp message using UI automation"""
-        try:
-            pyautogui.hotkey('command', 'tab') if self.os_type == "Darwin" else pyautogui.hotkey('alt', 'tab')
-            time.sleep(1)
-            
-            pyautogui.hotkey('command', 'f') if self.os_type == "Darwin" else pyautogui.hotkey('ctrl', 'f')
-            time.sleep(0.5)
-            
-            pyautogui.write(contact, interval=0.1)
-            time.sleep(1)
-            
-            pyautogui.press('enter')
-            time.sleep(1)
-            
-            pyautogui.write(message, interval=0.05)
-            time.sleep(0.5)
-            
-            pyautogui.press('enter')
-            
-            return f"Message sent to {contact}, sir."
-        
-        except Exception as e:
-            logger.error(f"WhatsApp send error: {e}")
-            return "Could not send message. Please ensure WhatsApp is open and focused."
+        """Send WhatsApp message using non-blocking UI automation."""
+        def _bg_send():
+            try:
+                if self.os_type == "Darwin":
+                    subprocess.Popen(['open', '-a', 'WhatsApp'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    time.sleep(0.8)
+                    pyautogui.hotkey('command', 'f')
+                else:
+                    pyautogui.hotkey('alt', 'tab')
+                    time.sleep(0.6)
+                    pyautogui.hotkey('ctrl', 'f')
+                time.sleep(0.35)
+                pyautogui.write(contact, interval=0.04)
+                time.sleep(0.6)
+                pyautogui.press('enter')
+                time.sleep(0.4)
+                pyautogui.write(message, interval=0.03)
+                time.sleep(0.25)
+                pyautogui.press('enter')
+            except Exception as e:
+                logger.error(f"WhatsApp send error: {e}")
+
+        threading.Thread(target=_bg_send, daemon=True).start()
+        return f"Sending message to {contact}, sir."
     
     @safe_execution
     def make_call(self, contact: str, video: bool = False) -> str:
-        """Make WhatsApp voice or video call"""
-        try:
-            self.open_whatsapp()
-            time.sleep(2)
-            
-            # Search for contact
-            pyautogui.hotkey('command', 'f') if self.os_type == "Darwin" else pyautogui.hotkey('ctrl', 'f')
-            time.sleep(0.5)
-            pyautogui.write(contact, interval=0.1)
-            time.sleep(1)
-            pyautogui.press('enter')
-            time.sleep(1)
-            
-            # Make call
-            if video:
-                pyautogui.hotkey('command', 'shift', 'v') if self.os_type == "Darwin" else pyautogui.hotkey('ctrl', 'shift', 'v')
-                call_type = "video"
-            else:
-                pyautogui.hotkey('command', 'shift', 'c') if self.os_type == "Darwin" else pyautogui.hotkey('ctrl', 'shift', 'c')
-                call_type = "voice"
-            
-            self.active_call = {'contact': contact, 'type': call_type, 'status': 'calling'}
-            self.data_manager.log_call(call_type, contact, 'initiated')
-            
-            return f"Calling {contact} ({call_type} call), sir..."
-        
-        except Exception as e:
-            logger.error(f"WhatsApp call error: {e}")
-            return f"Could not call {contact}."
+        """Make WhatsApp voice or video call without blocking voice response."""
+        call_type = "video" if video else "voice"
+        self.active_call = {'contact': contact, 'type': call_type, 'status': 'calling'}
+        self.data_manager.log_call(call_type, contact, 'initiated')
+
+        def _bg_call():
+            try:
+                if self.os_type == "Darwin":
+                    subprocess.Popen(['open', '-a', 'WhatsApp'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    time.sleep(1.0)
+                    pyautogui.hotkey('command', 'f')
+                else:
+                    webbrowser.open('https://web.whatsapp.com')
+                    time.sleep(1.5)
+                    pyautogui.hotkey('ctrl', 'f')
+                time.sleep(0.35)
+                pyautogui.write(contact, interval=0.04)
+                time.sleep(0.7)
+                pyautogui.press('enter')
+                time.sleep(0.5)
+                if video:
+                    pyautogui.hotkey('command', 'shift', 'v') if self.os_type == "Darwin" else pyautogui.hotkey('ctrl', 'shift', 'v')
+                else:
+                    pyautogui.hotkey('command', 'shift', 'c') if self.os_type == "Darwin" else pyautogui.hotkey('ctrl', 'shift', 'c')
+            except Exception as e:
+                logger.error(f"WhatsApp call error: {e}")
+
+        threading.Thread(target=_bg_call, daemon=True).start()
+        return f"Calling {contact} ({call_type} call), sir."
     
     @safe_execution
     def accept_call(self) -> str:
@@ -1842,8 +2504,15 @@ class VSCodeController:
     def open_in_vscode(self, filepath: Path) -> str:
         """Open file in VS Code"""
         try:
-            vscode_path = self.config.get('vscode_path', 'code')
-            subprocess.run([vscode_path, str(filepath)], timeout=5)
+            vscode_path = (self.config.get('vscode_path', '') or '').strip()
+            if vscode_path and Path(vscode_path).exists():
+                subprocess.Popen([vscode_path, str(filepath)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            elif shutil.which('code'):
+                subprocess.Popen(['code', str(filepath)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            elif platform.system() == 'Darwin':
+                subprocess.Popen(['open', '-a', 'Visual Studio Code', str(filepath)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            else:
+                return "Could not find VS Code executable."
             return f"Opened {filepath.name} in VS Code, sir."
         except Exception as e:
             logger.error(f"VS Code open error: {e}")
@@ -2070,11 +2739,22 @@ class SystemController:
     def lock_system(self) -> str:
         """Lock system"""
         if self.os_type == OSType.WINDOWS:
-            subprocess.run(['rundll32.exe', 'user32.dll,LockWorkStation'])
+            subprocess.run(['rundll32.exe', 'user32.dll,LockWorkStation'], check=True)
         elif self.os_type == OSType.DARWIN:
-            subprocess.run(['/System/Library/CoreServices/Menu Extras/User.menu/Contents/Resources/CGSession', '-suspend'])
+            cgsession = '/System/Library/CoreServices/Menu Extras/User.menu/Contents/Resources/CGSession'
+            if os.path.exists(cgsession):
+                subprocess.run([cgsession, '-suspend'], check=True)
+            else:
+                # Lock screen via macOS System Events shortcut (Ctrl+Cmd+Q), falling back to pmset display sleep
+                res = subprocess.run(
+                    ['osascript', '-e', 'tell application "System Events" to keystroke "q" using {control down, command down}'],
+                    capture_output=True,
+                    timeout=5,
+                )
+                if res.returncode != 0:
+                    subprocess.run(['pmset', 'displaysleepnow'], check=True, timeout=5)
         else:
-            subprocess.run(['xdg-screensaver', 'lock'])
+            subprocess.run(['xdg-screensaver', 'lock'], check=True)
         return "System locked, sir."
     
     @safe_execution
@@ -2264,43 +2944,130 @@ class CommandProcessor:
             'what is your name': self._handle_identity,
         }
     
+    def _extract_after(self, text: str, *markers: str) -> Optional[str]:
+        """Return text after the first case-insensitive marker, preserving original casing."""
+        text_lower = text.lower()
+        for marker in markers:
+            idx = text_lower.find(marker.lower())
+            if idx != -1:
+                value = text[idx + len(marker):].strip()
+                if value:
+                    return value
+        return None
+
     def process(self, command: str) -> Optional[str]:
         """Process command"""
         if not command:
             return None
         
         cmd_lower = command.lower()
+        cmd_stripped = cmd_lower.strip(" .,!?")
         
-        # Handle confirmations
+        # Handle explicit confirmations without hijacking unrelated follow-up commands
         if self.pending_confirmation:
-            if any(x in cmd_lower for x in ['yes', 'confirm', 'sure', 'ok', 'proceed']):
+            confirm_words = {'yes', 'y', 'confirm', 'sure', 'ok', 'okay', 'proceed', 'do it'}
+            cancel_words = {'no', 'n', 'cancel', 'abort', 'nevermind', 'never mind'}
+            if cmd_stripped in confirm_words:
                 result = self.pending_confirmation()
                 self.pending_confirmation = None
                 return result
-            elif any(x in cmd_lower for x in ['no', 'cancel', 'abort', 'nevermind']):
+            if cmd_stripped in cancel_words:
                 self.pending_confirmation = None
                 return "Operation cancelled, sir."
+            self.pending_confirmation = None
         
-        # Resolve references (it, that, this)
+        # Resolve references (it, that, this) using word boundaries so unrelated words are never corrupted
         resolved = self.jarvis.context_memory.resolve_reference(cmd_lower)
+        resolved_cmd = command
         if resolved:
-            cmd_lower = cmd_lower.replace('it', resolved).replace('that', resolved).replace('this', resolved)
+            cmd_lower = re.sub(r'\b(it|that|this)\b', lambda _m: resolved.lower(), cmd_lower)
+            resolved_cmd = re.sub(r'\b(it|that|this)\b', lambda _m: resolved, command, flags=re.IGNORECASE)
         
-        # Check for exit commands
-        if any(x in cmd_lower for x in ["stop", "exit", "quit", "goodbye", "bye"]):
+        # Check for immediate stop-speaking / quiet commands (don't send to AI!)
+        quiet_phrases = {
+            "stop", "stope", "jarvis stop", "jarvis stope", "stop speaking",
+            "quiet", "be quiet", "shut up", "chup", "ruko", "bas", "pause",
+        }
+        if cmd_stripped in quiet_phrases:
+            if hasattr(self.jarvis, 'interrupt_speech'):
+                self.jarvis.interrupt_speech()
+            return ""
+
+        # Check for explicit session-exit commands (do not intercept e.g. "stop music" or "stop song")
+        exit_phrases = {
+            "exit", "quit", "goodbye", "bye", "stop listening",
+            "end session", "switch off", "jarvis switch off", "go to sleep",
+        }
+        if cmd_stripped in exit_phrases or re.search(r'\b(exit|quit|goodbye|bye|switch off)\b', cmd_stripped):
             return "SESSION_END"
-        
-        # Match command to handler
-        for keyword, handler in self.handlers.items():
-            if keyword in cmd_lower:
+
+        # Quick direct VS Code launch ("vs code", "vscode", "open vs code")
+        if cmd_stripped in {"vs code", "vscode", "open vs code", "open vscode"}:
+            return self._handle_open_vscode(resolved_cmd, cmd_lower)
+
+        # Smart coding-to-VSCode intent (e.g. "write a code to find ... in python on vs code")
+        if re.search(r'\b(write|create|make|generate)\b.*\b(code|program|script|function)\b', cmd_lower):
+            return self._handle_write_code(resolved_cmd, cmd_lower)
+
+        # Hindi / Hinglish quick command normalization
+        if re.search(r'\b(kitne baje|time kya hua|time bata|samay kya)\b', cmd_lower):
+            return self._handle_time(resolved_cmd, cmd_lower)
+        if re.search(r'\b(aaj ki date|aaj kya tarikh|date kya hai)\b', cmd_lower):
+            return self._handle_date(resolved_cmd, cmd_lower)
+        if re.search(r'\b(gaana band|music band|song band)\b', cmd_lower):
+            return self._handle_stop_music(resolved_cmd, cmd_lower)
+
+        # Match longest/most-specific command keyword first using word boundaries
+        for keyword, handler in sorted(self.handlers.items(), key=lambda kv: len(kv[0]), reverse=True):
+            if re.search(rf'\b{re.escape(keyword)}\b', cmd_lower):
+                if not self._should_trigger_handler(keyword, cmd_lower, cmd_stripped):
+                    continue
                 try:
-                    return handler(command, cmd_lower)
+                    return handler(resolved_cmd, cmd_lower)
                 except Exception as e:
                     logger.error(f"Handler error: {e}")
                     return f"Error executing command: {str(e)}"
         
         # No handler matched - return None for AI processing
         return None
+
+    def _should_trigger_handler(self, keyword: str, cmd_lower: str, cmd_stripped: str) -> bool:
+        """Prevent single-word local handlers from hijacking natural conversational sentences."""
+        if keyword == 'time':
+            return cmd_stripped == 'time' or bool(re.search(
+                r'\b(what\s+time|current\s+time|time\s+is\s+it|tell\s+me\s+the\s+time|what\'s\s+the\s+time)\b',
+                cmd_lower,
+            ))
+        if keyword == 'date':
+            return cmd_stripped == 'date' or bool(re.search(
+                r'\b(what\s+date|today\'?s\s+date|current\s+date|what\s+is\s+the\s+date|date\s+today)\b',
+                cmd_lower,
+            ))
+        if keyword == 'system':
+            return cmd_stripped == 'system' or bool(re.search(
+                r'\b(system\s+info|system\s+status|system\s+health|lock\s+system|shutdown\s+system|restart\s+system)\b',
+                cmd_lower,
+            ))
+        if keyword == 'mode':
+            return cmd_stripped == 'mode' or bool(re.search(
+                r'\b(silent|night|idle|active|alert|developer|presentation|safe|normal|change|switch)\s+mode\b',
+                cmd_lower,
+            ))
+        if keyword == 'made':
+            return bool(re.search(r'\bwho\s+made\s+you\b', cmd_lower))
+        if keyword == 'creator':
+            return bool(re.search(r'\b(who\s+is\s+your\s+creator|your\s+creator|who\s+created)\b', cmd_lower))
+        if keyword == 'open':
+            return cmd_stripped == 'open' or cmd_lower.strip().startswith('open ')
+        if keyword == 'close':
+            return cmd_stripped == 'close' or cmd_lower.strip().startswith('close ')
+        if keyword == 'play':
+            return cmd_stripped == 'play' or cmd_lower.strip().startswith('play ')
+        if keyword == 'move':
+            return bool(re.search(r'\bmove\s+.+?\s+to\s+.+$', cmd_lower))
+        if keyword == 'rename':
+            return bool(re.search(r'\brename\s+.+?\s+to\s+.+$', cmd_lower))
+        return True
     
     def _handle_time(self, cmd, cmd_lower):
         now = datetime.now()
@@ -2317,13 +3084,14 @@ class CommandProcessor:
         return self.jarvis.weather_service.get_weather(city)
     
     def _handle_open_app(self, cmd, cmd_lower):
-        app = cmd_lower.split("open ", 1)[1].strip()
+        app = self._extract_after(cmd, "open ")
+        if not app:
+            return "What application would you like me to open, sir?"
         return self.jarvis.app_controller.open_application(app)
     
     def _handle_close_app(self, cmd, cmd_lower):
-        if "close " in cmd_lower:
-            app = cmd_lower.split("close ", 1)[1].strip()
-        else:
+        app = self._extract_after(cmd, "close ")
+        if not app:
             app = self.jarvis.context_memory.references.get('last_target')
             if not app:
                 return "What would you like me to close, sir?"
@@ -2339,10 +3107,11 @@ class CommandProcessor:
         return self.jarvis.whatsapp_controller.open_whatsapp()
     
     def _handle_whatsapp_message(self, cmd, cmd_lower):
-        if " to " in cmd_lower and ":" in cmd_lower:
-            parts = cmd_lower.split(" to ", 1)[1].split(":", 1)
-            if len(parts) == 2:
-                contact, message = parts[0].strip(), parts[1].strip()
+        after_to = self._extract_after(cmd, " to ")
+        if after_to and ":" in after_to:
+            contact, message = after_to.split(":", 1)
+            contact, message = contact.strip(), message.strip()
+            if contact and message:
                 return self.jarvis.whatsapp_controller.send_message(contact, message)
         return "Please use format: send message to [contact]: [message], sir."
     
@@ -2404,57 +3173,82 @@ class CommandProcessor:
         return "What coding problem should I search for, sir?"
     
     def _handle_create_file(self, cmd, cmd_lower):
-        if " named " in cmd_lower or " called " in cmd_lower:
-            separator = " named " if " named " in cmd_lower else " called "
-            filename = cmd_lower.split(separator, 1)[1].strip()
-            filepath, lang = self.jarvis.vscode_controller.create_file(filename)
-            return f"Created {filename}, sir. Would you like me to open it in VS Code?"
+        filename = self._extract_after(cmd, " named ", " called ")
+        if filename:
+            result = self.jarvis.vscode_controller.create_file(filename)
+            if isinstance(result, tuple):
+                filepath, _lang = result
+                return f"Created {filepath.name}, sir. Would you like me to open it in VS Code?"
+            return str(result)
         return "Please specify a filename, sir."
     
     def _handle_write_code(self, cmd, cmd_lower):
-        return "Please specify what code you'd like me to write, sir."
-    
+        task = re.sub(
+            r'\b(please|jarvis|on vs code|in vs code|on vscode|in vscode|making file|make file|create file)\b',
+            '',
+            cmd,
+            flags=re.IGNORECASE,
+        ).strip()
+        if not task or len(task) < 4:
+            return "Please specify what code you'd like me to write, sir."
+        lang = 'python'
+        for candidate, ext in [('javascript', '.js'), ('html', '.html'), ('css', '.css'), ('java', '.java'), ('c++', '.cpp'), ('cpp', '.cpp')]:
+            if candidate in cmd_lower:
+                lang = 'cpp' if candidate == 'c++' else candidate
+                break
+        code = self.jarvis.vscode_controller.generate_code(self.jarvis.ai, task, language=lang)
+        # Strip markdown fences if the model wrapped the code
+        fence_match = re.search(r'```(?:\w+)?\n([\s\S]*?)```', code or '')
+        if fence_match:
+            code = fence_match.group(1).strip()
+        filename = f"jarvis_code_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+        filepath, _ = self.jarvis.vscode_controller.create_file(filename, lang)
+        self.jarvis.vscode_controller.write_code(filepath, code)
+        self.jarvis.vscode_controller.open_in_vscode(filepath)
+        return f"Done, sir! I created {filepath.name} and opened it in VS Code."
+
     def _handle_run_program(self, cmd, cmd_lower):
         return "Please specify which program to run, sir."
-    
+
     def _handle_generate_code(self, cmd, cmd_lower):
-        if " to " in cmd_lower:
-            task = cmd_lower.split(" to ", 1)[1].strip()
-            code = self.jarvis.vscode_controller.generate_code(self.jarvis.ai, task)
-            filename = f"generated_{datetime.now().strftime('%Y%m%d_%H%M%S')}.py"
-            filepath, _ = self.jarvis.vscode_controller.create_file(filename, 'python')
-            self.jarvis.vscode_controller.write_code(filepath, code)
-            return f"Code generated and saved to {filename}, sir."
-        return "Please specify what code to generate, sir."
+        return self._handle_write_code(cmd, cmd_lower)
     
     def _handle_open_vscode(self, cmd, cmd_lower):
         return self.jarvis.app_controller.open_application('vscode')
     
     def _handle_create_folder(self, cmd, cmd_lower):
-        if " named " in cmd_lower or " called " in cmd_lower:
-            separator = " named " if " named " in cmd_lower else " called "
-            foldername = cmd_lower.split(separator, 1)[1].strip()
+        foldername = self._extract_after(cmd, " named ", " called ")
+        if foldername:
             return self.jarvis.file_manager.create_folder(foldername)
         return "Please specify a folder name, sir."
     
     def _handle_rename(self, cmd, cmd_lower):
+        match = re.search(r'\brename\s+(.+?)\s+to\s+(.+)$', cmd, flags=re.IGNORECASE)
+        if match:
+            old_path, new_name = match.group(1).strip(), match.group(2).strip()
+            return self.jarvis.file_manager.rename_file(old_path, new_name)
         return "Please specify what to rename and the new name, sir."
     
     def _handle_move(self, cmd, cmd_lower):
+        match = re.search(r'\bmove\s+(.+?)\s+to\s+(.+)$', cmd, flags=re.IGNORECASE)
+        if match:
+            src, dst = match.group(1).strip(), match.group(2).strip()
+            return self.jarvis.file_manager.move_file(src, dst)
         return "Please specify what to move and where, sir."
     
     def _handle_delete(self, cmd, cmd_lower):
-        if "delete " in cmd_lower:
-            filepath = cmd_lower.split("delete ", 1)[1].strip()
+        filepath = self._extract_after(cmd, "delete ")
+        if filepath:
             result = self.jarvis.file_manager.delete_file(filepath)
-            
             if result.startswith("CONFIRM_DELETE"):
-                self.pending_confirmation = lambda: self.jarvis.file_manager.delete_file(filepath, confirmed=True)
-            
+                self.pending_confirmation = lambda fp=filepath: self.jarvis.file_manager.delete_file(fp, confirmed=True)
             return result
         return "What would you like me to delete, sir?"
     
     def _handle_search_files(self, cmd, cmd_lower):
+        pattern = self._extract_after(cmd, "search files for ", "search files ")
+        if pattern:
+            return self.jarvis.file_manager.search_files(".", pattern)
         return "Please specify what files to search for, sir."
     
     def _handle_volume(self, cmd, cmd_lower):
@@ -2633,15 +3427,9 @@ class EnhancedCommandProcessor(CommandProcessor):
     
     def _handle_play_music(self, cmd, cmd_lower):
         """Play music from YouTube"""
-        if "named " in cmd_lower or "called " in cmd_lower or " by " in cmd_lower:
-            separator = " named " if " named " in cmd_lower else " called " if " called " in cmd_lower else " by "
-            query = cmd_lower.split(separator, 1)[1].strip()
+        query = self._extract_after(cmd, " named ", " called ", " by ", "play music ", "play song ")
+        if query:
             return self.jarvis.music_controller.search_and_play(query)
-        elif "play music" in cmd_lower:
-            query = cmd_lower.replace("play music", "").strip()
-            if query:
-                return self.jarvis.music_controller.search_and_play(query)
-        
         return "What song would you like me to play, sir?"
     
     def _handle_play_youtube(self, cmd, cmd_lower):
@@ -2774,6 +3562,273 @@ class EnhancedCommandProcessor(CommandProcessor):
         return f"Available styles: {', '.join(styles.keys())}, sir."
 
 # ============================================================================
+# LOW-LATENCY AUDIO INPUT ENGINE (VAD + PRE-ROLL + BARGE-IN)
+# ============================================================================
+class AudioInputEngine:
+    """PyAudio + NumPy VAD audio engine with pre-roll buffer and mic auto-reconnect."""
+
+    SAMPLE_RATE = 16000
+    FRAME_DURATION_MS = 30
+    CHUNK_SIZE = int(SAMPLE_RATE * FRAME_DURATION_MS / 1000)  # 480 samples = 30ms
+
+    def __init__(self, config: ConfigManager):
+        self.config = config
+        self.noise_floor = 250.0
+        self.available = False
+        self._pa = None
+        self._stream = None
+        self._lock = threading.Lock()
+        self.audio_level_callback = None
+        self._init_pyaudio()
+
+    def _init_pyaudio(self):
+        try:
+            import pyaudio
+            import numpy as np
+            self._pyaudio = pyaudio
+            self._np = np
+            self._pa = pyaudio.PyAudio()
+            # Probe default input device
+            info = self._pa.get_default_input_device_info()
+            self.available = bool(info and info.get('maxInputChannels', 0) > 0)
+        except Exception as e:
+            logger.debug(f"AudioInputEngine PyAudio unavailable ({e})")
+            self.available = False
+
+    def _open_stream(self):
+        if not self.available or not self._pa:
+            return None
+        try:
+            if self._stream is not None:
+                try:
+                    self._stream.stop_stream()
+                    self._stream.close()
+                except Exception:
+                    pass
+            self._stream = self._pa.open(
+                format=self._pyaudio.paInt16,
+                channels=1,
+                rate=self.SAMPLE_RATE,
+                input=True,
+                frames_per_buffer=self.CHUNK_SIZE,
+            )
+            return self._stream
+        except Exception as e:
+            logger.warning(f"Mic stream open failed: {e}")
+            self._stream = None
+            return None
+
+    def _frame_stats(self, data: bytes) -> Tuple[float, float]:
+        samples = self._np.frombuffer(data, dtype=self._np.int16).astype(self._np.float32)
+        if samples.size == 0:
+            return 0.0, 0.0
+        rms = float(self._np.sqrt(self._np.mean(samples * samples)))
+        peak = float(self._np.max(self._np.abs(samples)))
+        return rms, peak
+
+    def is_clap_frame(self, data: bytes, sensitivity: float = 1.0) -> bool:
+        """Detect a sharp percussive clap transient (high peak + high crest factor)."""
+        rms, peak = self._frame_stats(data)
+        if rms <= 0.0:
+            return False
+        sens = max(0.4, min(2.0, float(sensitivity)))
+        peak_thresh = max(self.noise_floor * 7.5, 3200.0) / sens
+        crest_factor = peak / max(rms, 1.0)
+        return peak >= peak_thresh and crest_factor >= 3.2
+
+    def detect_double_clap(self, timeout: float = 0.85, cancel_event: Optional[threading.Event] = None) -> bool:
+        """Low-CPU passive listener for two consecutive claps within 0.16s–0.85s."""
+        if not self.available or not self.config.get('double_clap_enabled', True):
+            return False
+        with self._lock:
+            stream = self._stream if (self._stream and self._stream.is_active()) else self._open_stream()
+            if not stream:
+                return False
+            sensitivity = float(self.config.get('clap_sensitivity', 1.0))
+            max_frames = max(10, int(timeout * 1000 / self.FRAME_DURATION_MS))
+            clap_times: List[float] = []
+            cooldown_until = 0.0
+            for _ in range(max_frames):
+                if cancel_event and cancel_event.is_set():
+                    return False
+                try:
+                    data = stream.read(self.CHUNK_SIZE, exception_on_overflow=False)
+                except Exception:
+                    return False
+                now = time.time()
+                if now < cooldown_until:
+                    continue
+                if self.is_clap_frame(data, sensitivity):
+                    clap_times.append(now)
+                    cooldown_until = now + 0.15  # Debounce single clap decay
+                    if len(clap_times) >= 2:
+                        delta = clap_times[-1] - clap_times[-2]
+                        if 0.16 <= delta <= 0.85:
+                            return True
+                        clap_times = [clap_times[-1]]
+            return False
+
+    def _emit_level(self, rms: float):
+        if self.audio_level_callback:
+            # Normalize relative to conversational speech (~3500 RMS)
+            norm = min(1.0, max(0.0, (rms - self.noise_floor * 0.6) / 3200.0))
+            try:
+                self.audio_level_callback(norm)
+            except Exception:
+                pass
+
+    def calibrate(self, duration: float = 0.6):
+        if not self.available:
+            return
+        with self._lock:
+            stream = self._open_stream()
+            if not stream:
+                return
+            frames = max(5, int((duration * 1000) / self.FRAME_DURATION_MS))
+            rms_vals = []
+            for _ in range(frames):
+                try:
+                    data = stream.read(self.CHUNK_SIZE, exception_on_overflow=False)
+                    rms, _ = self._frame_stats(data)
+                    rms_vals.append(rms)
+                except Exception:
+                    break
+            if rms_vals:
+                median_rms = float(self._np.median(rms_vals))
+                self.noise_floor = max(150.0, min(median_rms * 1.4, 1800.0))
+                logger.info(f"AudioInputEngine calibrated noise_floor={self.noise_floor:.1f}")
+
+    def capture_utterance(
+        self,
+        timeout: float = 5.0,
+        phrase_limit: float = 15.0,
+        on_speech_start=None,
+        cancel_event: Optional[threading.Event] = None,
+    ):
+        """Listen with pre-roll ring buffer and adaptive VAD; returns sr.AudioData or None."""
+        if not self.available or not SPEECH_AVAILABLE:
+            return None
+
+        with self._lock:
+            stream = self._stream if (self._stream and self._stream.is_active()) else self._open_stream()
+            if not stream:
+                # Reconnect attempt
+                self._init_pyaudio()
+                stream = self._open_stream()
+                if not stream:
+                    return None
+
+            pre_roll = deque(maxlen=12)  # ~360ms pre-roll prevents clipping first words
+            voiced_frames: List[bytes] = []
+            speech_started = False
+            speech_onset_count = 0
+            silence_frames = 0
+            silence_limit_frames = max(15, int(self.config.get('vad_silence_duration', 0.9) * 1000 / self.FRAME_DURATION_MS))
+            max_wait_frames = max(10, int(timeout * 1000 / self.FRAME_DURATION_MS))
+            max_phrase_frames = max(30, int(phrase_limit * 1000 / self.FRAME_DURATION_MS))
+            speech_thresh = max(self.noise_floor * 2.8, 420.0)
+
+            wait_count = 0
+            phrase_count = 0
+            try:
+                while True:
+                    if cancel_event and cancel_event.is_set():
+                        return None
+                    try:
+                        data = stream.read(self.CHUNK_SIZE, exception_on_overflow=False)
+                    except OSError as e:
+                        logger.warning(f"Mic read error ({e}), reconnecting...")
+                        stream = self._open_stream()
+                        if not stream:
+                            return None
+                        continue
+
+                    rms, _ = self._frame_stats(data)
+                    self._emit_level(rms)
+
+                    if not speech_started:
+                        pre_roll.append(data)
+                        wait_count += 1
+                        # Slowly adapt noise floor when quiet
+                        if rms < speech_thresh * 0.8:
+                            self.noise_floor = 0.95 * self.noise_floor + 0.05 * max(140.0, rms)
+                            speech_thresh = max(self.noise_floor * 2.8, 420.0)
+
+                        if rms >= speech_thresh:
+                            speech_onset_count += 1
+                            if speech_onset_count >= 4:  # ~120ms sustained onset prevents room-noise triggers
+                                speech_started = True
+                                voiced_frames.extend(pre_roll)
+                                if on_speech_start:
+                                    on_speech_start()
+                        else:
+                            speech_onset_count = 0
+
+                        if wait_count >= max_wait_frames:
+                            return None
+                    else:
+                        voiced_frames.append(data)
+                        phrase_count += 1
+                        if rms >= speech_thresh * 0.75:
+                            silence_frames = 0
+                        else:
+                            silence_frames += 1
+
+                        if silence_frames >= silence_limit_frames or phrase_count >= max_phrase_frames:
+                            break
+            finally:
+                self._emit_level(0.0)
+
+            # Require meaningful speech length (> ~200ms beyond pre-roll) to avoid phantom STT calls
+            if len(voiced_frames) < 18:
+                return None
+
+            raw_pcm = b"".join(voiced_frames)
+            return sr.AudioData(raw_pcm, self.SAMPLE_RATE, 2)
+
+    def detect_barge_in(self, stop_check) -> bool:
+        """Monitor mic during TTS playback; returns True if sustained user speech is detected."""
+        if not self.available:
+            return False
+        with self._lock:
+            stream = self._stream if (self._stream and self._stream.is_active()) else self._open_stream()
+            if not stream:
+                return False
+            mult = float(self.config.get('barge_in_threshold', 2.4))
+            barge_thresh = max(self.noise_floor * mult, 550.0)
+            consecutive = 0
+            while stop_check():
+                try:
+                    data = stream.read(self.CHUNK_SIZE, exception_on_overflow=False)
+                except Exception:
+                    return False
+                rms, _ = self._frame_stats(data)
+                if rms >= barge_thresh:
+                    consecutive += 1
+                    if consecutive >= 6:  # ~180ms sustained speech
+                        return True
+                else:
+                    consecutive = max(0, consecutive - 1)
+            return False
+
+    def close(self):
+        with self._lock:
+            if self._stream is not None:
+                try:
+                    self._stream.stop_stream()
+                    self._stream.close()
+                except Exception:
+                    pass
+                self._stream = None
+            if self._pa is not None:
+                try:
+                    self._pa.terminate()
+                except Exception:
+                    pass
+                self._pa = None
+
+
+# ============================================================================
 # JARVIS MARK I ENHANCED
 # ============================================================================
 class JarvisMarkIEnhanced:
@@ -2790,13 +3845,13 @@ class JarvisMarkIEnhanced:
         self.fast_mode = True
         self.response_cache = {}  # Cache common responses
         self.command_blacklist = []  # Commands to ignore
-        self.min_command_length = 3 
-        # Pre-cache common responses
-        self._precache_responses()
+        self.min_command_length = 3
         
         # Initialize core systems
         self.config = ConfigManager()
         self.data_manager = DataManager()
+        self.data_manager.start_session()
+        self.conversation_manager = ConversationManager()
         self.os_manager = OSManager()
         self.os_type = self.os_manager.get_os_type()
         
@@ -2809,12 +3864,23 @@ class JarvisMarkIEnhanced:
         self.enhanced_speech_manager = EnhancedSpeechManager(self.os_type, self.config, self.language_detector)
         self.speech_manager = self.enhanced_speech_manager  # For compatibility
         
-        # Initialize voice recognition
+        # Initialize voice recognition safely (gracefully fall back to text mode if no mic)
+        self.mic = None
+        self.audio_engine = None
         if SPEECH_AVAILABLE:
-            self.recognizer = sr.Recognizer()
-            self.recognizer.energy_threshold = self.config.get('energy_threshold', 3000)
-            self.recognizer.dynamic_energy_threshold = self.config.get('dynamic_energy', True)
-            self.mic = sr.Microphone()
+            try:
+                self.recognizer = sr.Recognizer()
+                self.recognizer.energy_threshold = self.config.get('energy_threshold', 300)
+                self.recognizer.dynamic_energy_threshold = self.config.get('dynamic_energy', True)
+                self.recognizer.pause_threshold = self.config.get('vad_silence_duration', 0.9)
+                self.mic = sr.Microphone()
+                self.audio_engine = AudioInputEngine(self.config)
+            except Exception as e:
+                logger.warning(f"Microphone unavailable ({e}); falling back to text mode.")
+                self.recognizer = None
+                self.mic = None
+                self.audio_engine = None
+                print("⚠️ Microphone unavailable. Text mode only.")
         else:
             self.recognizer = None
             print("⚠️ Voice recognition unavailable. Text mode only.")
@@ -2838,11 +3904,23 @@ class JarvisMarkIEnhanced:
         # Initialize ENHANCED command processor
         self.command_processor = EnhancedCommandProcessor(self)
         
-        # Session state
+        # Pre-cache common responses (must be done after weather_service is initialized)
+        self._precache_responses()
+        
+        # Session & state machine
         self.active_session = False
         self.shutdown_flag = False
         self.operation_mode = OperationMode.NORMAL
-        self.system_state = SystemState.IDLE
+        self.system_state = SystemState.INITIALIZING
+        self.last_user_language = self.config.get('language_mode', 'auto')
+        self.last_audio_data = None
+        self._state_callbacks = []
+        self._cancel_event = threading.Event()
+        self.services_ready = {
+            'ai': bool(self.config.get('api_key')),
+            'mic': bool(self.mic is not None),
+            'tts': True,
+        }
         
         # Statistics
         self.stats = {
@@ -2874,18 +3952,38 @@ class JarvisMarkIEnhanced:
             "who are you": "I am JARVIS, created by Mr. Prabhnoor Singh of Singh Industries, sir.",
         }
     
+    def register_state_callback(self, callback):
+        """Register a listener notified on real backend SystemState transitions."""
+        if callback and callback not in self._state_callbacks:
+            self._state_callbacks.append(callback)
+
+    def set_state(self, new_state: SystemState):
+        """Transition backend SystemState and notify observers."""
+        if self.system_state != new_state:
+            self.system_state = new_state
+            for cb in list(self._state_callbacks):
+                try:
+                    cb(new_state)
+                except Exception:
+                    pass
+
     def _calibrate_microphone(self):
         """Calibrate microphone safely"""
         try:
             print("⚡ Calibrating microphone...")
-            with self.mic as source:
-                self.recognizer.adjust_for_ambient_noise(
-                    source,
-                    duration=self.config.get('ambient_noise_duration', 0.5)
-                )
+            if self.audio_engine and self.audio_engine.available:
+                self.audio_engine.calibrate(self.config.get('ambient_noise_duration', 0.8))
+            elif self.mic and self.recognizer:
+                with self.mic as source:
+                    self.recognizer.adjust_for_ambient_noise(
+                        source,
+                        duration=self.config.get('ambient_noise_duration', 0.8)
+                    )
             print("✓ Microphone ready\n")
         except Exception as e:
             logger.error(f"Mic calibration failed: {e}")
+        finally:
+            self.set_state(SystemState.IDLE)
     
     def _print_enhanced_startup_info(self):
         """Print enhanced startup information"""
@@ -2922,134 +4020,341 @@ class JarvisMarkIEnhanced:
         self.operation_mode = mode
         self.enhanced_speech_manager.operation_mode = mode
     
-    def speak(self, text: str, language: str = None, human_like: bool = None):
-        """Enhanced speak method"""
-        self.system_state = SystemState.SPEAKING
-        self.enhanced_speech_manager.speak(text, language, human_like)
-        self.system_state = SystemState.IDLE
-    
-    def listen(self, timeout: int = None) -> Optional[str]:
-        """Listen for voice input safely"""
+    def reopen_conversation(self, conv_id: str) -> Optional[Dict[str, Any]]:
+        """Switch to a saved conversation and restore its context into AI memory."""
+        conv = self.conversation_manager.set_active_conversation(conv_id)
+        if conv:
+            self.ai.load_conversation_history(conv.get("messages", []))
+            if conv.get("language"):
+                self.last_user_language = conv["language"]
+        return conv
+
+    def speak(self, text: str, language: str = None, human_like: bool = None, save_audio_path: Optional[str] = None):
+        """Enhanced speak method with optional barge-in monitoring and audio saving."""
+        self.set_state(SystemState.SPEAKING)
+        interrupted = False
+        barge_thread = None
+
+        if (
+            self.config.get('interrupt_enabled', True)
+            and self.audio_engine
+            and self.audio_engine.available
+        ):
+            def _watch_barge_in():
+                nonlocal interrupted
+                if self.audio_engine.detect_barge_in(lambda: self.enhanced_speech_manager.is_speaking):
+                    interrupted = True
+                    self.interrupt_speech()
+
+            barge_thread = threading.Thread(target=_watch_barge_in, daemon=True)
+            barge_thread.start()
+
+        self.enhanced_speech_manager.speak(text, language, human_like, save_audio_path=save_audio_path)
+        if barge_thread and barge_thread.is_alive():
+            barge_thread.join(timeout=0.2)
+
+        if interrupted:
+            self.set_state(SystemState.INTERRUPTED)
+        else:
+            self.set_state(SystemState.IDLE)
+        return interrupted
+
+    def interrupt_speech(self):
+        """Immediately stop TTS and cancel any streaming generation."""
+        self._cancel_event.set()
+        self.enhanced_speech_manager.interrupt()
+        self.set_state(SystemState.INTERRUPTED)
+
+    def _recognize_audio(self, audio) -> Optional[str]:
+        """Recognize speech across English, Hindi, and Hinglish."""
+        if not self.recognizer or audio is None:
+            return None
+
+        lang_mode = self.config.get('language_mode', 'auto')
+        if lang_mode == 'hi':
+            stt_lang = 'hi-IN'
+        elif lang_mode == 'en':
+            stt_lang = 'en-US'
+        elif lang_mode == 'hinglish' or self.last_user_language in ('hi', 'hinglish'):
+            stt_lang = 'hi-IN'
+        else:
+            stt_lang = 'en-IN'
+
+        try:
+            text = self.recognizer.recognize_google(audio, language=stt_lang)
+            return text.strip() if text else None
+        except sr.UnknownValueError:
+            return None
+        except Exception as e:
+            logger.debug(f"Speech recognition fallback ({e})")
+            return None
+
+    def listen(self, timeout: float = None) -> Optional[str]:
+        """Listen for voice input using VAD + pre-roll buffer with sr.Microphone fallback."""
         if not self.recognizer:
             return None
-        
+
         if timeout is None:
             timeout = self.config.get('listen_timeout', 5)
-        
-        self.system_state = SystemState.LISTENING
-        
+
+        self._cancel_event.clear()
+        self.set_state(SystemState.LISTENING)
+
         try:
             print("🎤 Listening...")
-            with self.mic as source:
-                audio = self.recognizer.listen(
-                    source,
+            audio = None
+            if self.audio_engine and self.audio_engine.available:
+                audio = self.audio_engine.capture_utterance(
                     timeout=timeout,
-                    phrase_time_limit=self.config.get('phrase_time_limit', 8)
+                    phrase_limit=self.config.get('phrase_time_limit', 15),
+                    on_speech_start=lambda: self.set_state(SystemState.USER_SPEAKING),
+                    cancel_event=self._cancel_event,
                 )
-                text = self.recognizer.recognize_google(
-                    audio,
-                    language=self.config.get('language', 'en')
-                )
+            elif self.mic:
+                with self.mic as source:
+                    audio = self.recognizer.listen(
+                        source,
+                        timeout=timeout,
+                        phrase_time_limit=self.config.get('phrase_time_limit', 15)
+                    )
+
+            if audio is None:
+                self.last_audio_data = None
+                return None
+
+            self.last_audio_data = audio
+            self.set_state(SystemState.PROCESSING)
+            text = self._recognize_audio(audio)
+            if text:
                 print(f"✓ You: {text}")
-                return text.lower()
+            return text
         except sr.WaitTimeoutError:
             return None
         except sr.UnknownValueError:
             return None
         except Exception as e:
             logger.error(f"Listen error: {e}")
+            self.set_state(SystemState.ERROR)
             return None
         finally:
-            self.system_state = SystemState.IDLE
-    
+            if self.system_state in (SystemState.LISTENING, SystemState.USER_SPEAKING):
+                self.set_state(SystemState.IDLE)
+
     def hotword_listen(self) -> bool:
-        """Listen for hotword safely"""
+        """Listen for hotword safely (supports phonetic variants)."""
         if not self.recognizer:
             return False
-        
-        hotword = self.config.get('hotword', 'jarvis')
+
+        hotword = self.config.get('hotword', 'jarvis').lower()
+        variants = {hotword, 'jarvish', 'jarves', 'hey jarvis'}
         try:
-            with self.mic as source:
-                audio = self.recognizer.listen(source, timeout=3, phrase_time_limit=5)
-                text = self.recognizer.recognize_google(audio).lower()
-                return hotword in text
-        except:
+            audio = None
+            if self.audio_engine and self.audio_engine.available:
+                audio = self.audio_engine.capture_utterance(timeout=2.5, phrase_limit=4.0)
+            elif self.mic:
+                with self.mic as source:
+                    audio = self.recognizer.listen(source, timeout=2.5, phrase_time_limit=4)
+            if audio is None:
+                return False
+            text = (self._recognize_audio(audio) or "").lower()
+            return any(v in text for v in variants)
+        except Exception:
             return False
-    
+
     def process_command(self, command: str) -> Optional[str]:
-        """Process command"""
+        """Process command or natural conversational turn with unified multilingual support."""
         if not command:
             return None
-        
-        self.system_state = SystemState.PROCESSING
+
+        self.set_state(SystemState.PROCESSING)
         self.stats['commands_processed'] += 1
         self.data_manager.log_command(command)
-        
+
+        # Detect language style for unified multilingual pipeline
+        lang_mode = self.config.get('language_mode', 'auto')
+        detected_style = self.language_detector.detect_style(command) if lang_mode == 'auto' else lang_mode
+        if detected_style in ('en', 'hi', 'hinglish'):
+            self.last_user_language = detected_style
+
         # Add to context memory
         self.context_memory.add_interaction(command)
-        
+
         # Process through command processor
         result = self.command_processor.process(command)
-        
+
         if result == "SESSION_END":
             self.active_session = False
-            result = "Session ended. Say my name when you need me, sir."
-        elif not result:
-            # No handler matched - use AI
+            result = (
+                "ठीक है, फिर बात करते हैं!"
+                if self.last_user_language in ('hi', 'hinglish')
+                else "Alright, catch you later! Just call me whenever you need me."
+            )
+        elif result is None:
+            # Conversational AI turn
+            self.set_state(SystemState.THINKING)
             self.stats['ai_queries'] += 1
-            result = self.ai.query(command)
-        
-        self.system_state = SystemState.IDLE
+            result = self.ai.query(command, language_hint=self.last_user_language)
+
+        self.set_state(SystemState.IDLE)
         return result
-    
+
+    def process_command_streaming(
+        self,
+        command: str,
+        save_audio_path: Optional[str] = None,
+        on_token=None,
+    ):
+        """Low-latency streaming pipeline: stream AI tokens and speak sentence-by-sentence immediately.
+
+        Returns (response_text, interrupted, metrics_dict).
+        """
+        t_start = time.perf_counter()
+        metrics = {"first_token_ms": None, "first_audio_ms": None, "total_ms": None}
+        if not command:
+            return "", False, metrics
+
+        self._cancel_event.clear()
+        self.set_state(SystemState.PROCESSING)
+        self.stats['commands_processed'] += 1
+        self.data_manager.log_command(command)
+
+        lang_mode = self.config.get('language_mode', 'auto')
+        detected_style = self.language_detector.detect_style(command) if lang_mode == 'auto' else lang_mode
+        if detected_style in ('en', 'hi', 'hinglish'):
+            self.last_user_language = detected_style
+
+        self.context_memory.add_interaction(command)
+        result = self.command_processor.process(command)
+
+        if result == "SESSION_END":
+            self.active_session = False
+            result = (
+                "ठीक है, फिर बात करते हैं!"
+                if self.last_user_language in ('hi', 'hinglish')
+                else "Alright, catch you later! Just call me whenever you need me."
+            )
+
+        if result is not None:
+            if not result:
+                metrics["total_ms"] = round((time.perf_counter() - t_start) * 1000, 1)
+                self.set_state(SystemState.IDLE)
+                return "", False, metrics
+            t_audio = time.perf_counter()
+            metrics["first_audio_ms"] = round((t_audio - t_start) * 1000, 1)
+            interrupted = bool(
+                self.speak(result, language=self.last_user_language, save_audio_path=save_audio_path)
+            )
+            metrics["total_ms"] = round((time.perf_counter() - t_start) * 1000, 1)
+            logger.info(f"[LATENCY][LOCAL] first_audio={metrics['first_audio_ms']}ms total={metrics['total_ms']}ms")
+            self.set_state(SystemState.INTERRUPTED if interrupted else SystemState.IDLE)
+            return result, interrupted, metrics
+
+        # Conversational AI streaming turn
+        self.set_state(SystemState.THINKING)
+        self.stats['ai_queries'] += 1
+
+        sentence_q: queue.Queue = queue.Queue()
+        interrupted_flag = {"value": False}
+        first_audio_saved = {"done": False}
+        sentences_queued = {"count": 0}
+
+        def _tts_worker():
+            while True:
+                item = sentence_q.get()
+                if item is None:
+                    sentence_q.task_done()
+                    break
+                if self._cancel_event.is_set() or interrupted_flag["value"]:
+                    sentence_q.task_done()
+                    continue
+                if metrics["first_audio_ms"] is None:
+                    metrics["first_audio_ms"] = round((time.perf_counter() - t_start) * 1000, 1)
+                target = save_audio_path if (save_audio_path and not first_audio_saved["done"]) else None
+                try:
+                    was_interrupted = bool(
+                        self.speak(item, language=self.last_user_language, save_audio_path=target)
+                    )
+                    if target:
+                        first_audio_saved["done"] = True
+                    if was_interrupted:
+                        interrupted_flag["value"] = True
+                        self._cancel_event.set()
+                except Exception as e:
+                    logger.error(f"Streaming TTS worker error: {e}")
+                finally:
+                    sentence_q.task_done()
+
+        tts_thread = threading.Thread(target=_tts_worker, daemon=True)
+        tts_thread.start()
+
+        def _on_tok(tok: str):
+            if metrics["first_token_ms"] is None:
+                metrics["first_token_ms"] = round((time.perf_counter() - t_start) * 1000, 1)
+            if on_token:
+                try:
+                    on_token(tok)
+                except Exception:
+                    pass
+
+        def _on_sent(sent: str):
+            if sent and not self._cancel_event.is_set():
+                sentences_queued["count"] += 1
+                sentence_q.put(sent)
+
+        response = self.ai.query_stream(
+            command,
+            language_hint=self.last_user_language,
+            on_token=_on_tok,
+            on_sentence=_on_sent,
+            cancel_event=self._cancel_event,
+        ) or ""
+
+        # If query_stream fell back to synchronous query() without triggering on_sentence
+        if response and sentences_queued["count"] == 0 and not self._cancel_event.is_set():
+            sentence_q.put(response)
+
+        sentence_q.put(None)
+        tts_thread.join(timeout=45.0)
+
+        metrics["total_ms"] = round((time.perf_counter() - t_start) * 1000, 1)
+        logger.info(
+            f"[LATENCY][STREAM] first_token={metrics['first_token_ms']}ms "
+            f"first_audio={metrics['first_audio_ms']}ms total={metrics['total_ms']}ms"
+        )
+        self.set_state(SystemState.INTERRUPTED if interrupted_flag["value"] else SystemState.IDLE)
+        return response, interrupted_flag["value"], metrics
+
+    def get_startup_greeting(self) -> str:
+        """Return a natural, single startup greeting reflecting actual readiness."""
+        if not self.services_ready.get('mic', True):
+            return "Hey! JARVIS is online in text mode — microphone isn't connected right now."
+        return "Hey! JARVIS is online. What's up?"
+
     def run_session(self):
-        """Run active session"""
-        greetings = [
-            "I'm listening, sir. How may I assist you?",
-            "At your service. What do you need, sir?",
-            "Ready and waiting. What can I do for you, sir?",
-            "Systems online. How can I help, sir?",
-        ]
-        self.speak(random.choice(greetings))
-        
+        """Run active conversational session with fluid turn-taking."""
+        self.speak("Hey! I'm listening, what's on your mind?")
+
         while self.active_session and not self.shutdown_flag:
             try:
                 command = self.listen()
-                
+
                 if command:
-                    # Check for exit commands
-                    if any(x in command for x in ["stop", "exit", "quit", "goodbye", "bye"]):
-                        self.active_session = False
-                        farewells = [
-                            "Session ended. I'll be here when you need me, sir.",
-                            "Signing off. Call me anytime, sir.",
-                            "Going into standby mode. Just say my name when you're ready, sir.",
-                            "Session closed. I'm always here if you need anything, sir.",
-                        ]
-                        self.speak(random.choice(farewells))
-                        break
-                    
-                    # Process command
                     result = self.process_command(command)
                     if result:
                         self.speak(result)
-            
+                        if not self.active_session:
+                            break
+
             except KeyboardInterrupt:
                 self.active_session = False
                 break
             except Exception as e:
                 logger.error(f"Session error: {e}")
-                time.sleep(0.5)
-    
+                time.sleep(0.3)
+
     def run(self):
         """Main run loop"""
-        startup_messages = [
-            "JARVIS MARK I ENHANCED online and ready, sir. All systems operational.",
-            "Good to see you, sir. JARVIS MARK I ENHANCED at your service.",
-            "Systems initialized successfully. How may I assist you today, sir?",
-            "JARVIS MARK I ENHANCED reporting for duty. Ready for your commands, sir.",
-        ]
-        self.speak(random.choice(startup_messages))
+        self.speak(self.get_startup_greeting())
         
         try:
             while not self.shutdown_flag:
@@ -3079,19 +4384,18 @@ class JarvisMarkIEnhanced:
             self.shutdown()
     
     def shutdown(self):
-        """Shutdown JARVIS"""
+        """Shutdown JARVIS cleanly and without blocking the UI."""
+        if getattr(self, '_shutdown_done', False):
+            return
+        self._shutdown_done = True
         print("\n⚡ Shutting down JARVIS MARK I ENHANCED...")
-        shutdown_messages = [
-            "Powering down systems. Goodbye, sir.",
-            "Shutting down. It's been a pleasure serving you, sir.",
-            "Going offline. Until next time, sir.",
-            "Systems shutting down. Stay safe, sir.",
-        ]
-        self.speak(random.choice(shutdown_messages))
-        time.sleep(2)
-        
-        # Stop all systems
+
+        # Stop all systems immediately
+        self.shutdown_flag = True
+        self._cancel_event.set()
         self.enhanced_speech_manager.stop()
+        if getattr(self, 'audio_engine', None):
+            self.audio_engine.close()
         self.music_controller.stop()
         self.system_monitor.stop_monitoring()
         self.data_manager.shutdown()

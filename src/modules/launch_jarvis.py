@@ -30,22 +30,22 @@ def check_dependencies():
     print("🔍 Checking dependencies...")
     
     required_packages = [
-        "PyQt5",
-        "pygame",
-        "psutil",
-        "numpy",
-        "requests",
-        "pyautogui",
-        "pyperclip",
-        "speechrecognition",
-        "pyttsx3",
-        "gtts",
+        ("PyQt5", "PyQt5"),
+        ("pygame", "pygame"),
+        ("psutil", "psutil"),
+        ("numpy", "numpy"),
+        ("requests", "requests"),
+        ("pyautogui", "pyautogui"),
+        ("pyperclip", "pyperclip"),
+        ("SpeechRecognition", "speech_recognition"),
+        ("pyttsx3", "pyttsx3"),
+        ("gtts", "gtts"),
     ]
     
     missing = []
-    for package in required_packages:
+    for package, import_name in required_packages:
         try:
-            __import__(package.replace("-", "_"))
+            __import__(import_name)
             print(f"  ✓ {package}")
         except ImportError:
             missing.append(package)

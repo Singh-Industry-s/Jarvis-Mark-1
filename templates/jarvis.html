@@ -58,12 +58,14 @@
         
         // Main component with API integration
         const JarvisMarkI = () => {
-            // ... (paste the full React component code here)
-            // Modify handleSubmitCommand to use api.command()
-            // Modify stats fetching to use api.stats()
-            
+            const [status, setStatus] = useState("ONLINE");
             return (
-                // ... JSX code
+                <div className="min-h-screen bg-slate-950 text-cyan-300 flex items-center justify-center">
+                    <div className="p-6 border border-cyan-500/40 rounded-lg text-center">
+                        <h1 className="text-2xl font-bold tracking-widest">JARVIS MARK I</h1>
+                        <p className="mt-2 text-sm text-cyan-200/80">Status: {status}</p>
+                    </div>
+                </div>
             );
         };
         

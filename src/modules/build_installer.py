@@ -9,6 +9,7 @@ import sys
 import shutil
 import platform
 import subprocess
+from datetime import datetime
 from pathlib import Path
 
 class JarvisInstallerBuilder:
@@ -41,15 +42,17 @@ class JarvisInstallerBuilder:
         # Source directories to include
         source_dirs = [
             "MAIN_JARVIS_SOFTWARE/src",
-            "MAIN_JARVIS_SOFTWARE/data",
-            "MAIN_JARVIS_SOFTWARE/config",
         ]
         
         # Main files
-        main_files = ["jarvisgui.py", "jarvis.py", "launch_jarvis.py"]
+        main_files = [
+            "MAIN_JARVIS_SOFTWARE/jarvisgui.py",
+            "MAIN_JARVIS_SOFTWARE/jarvis.py",
+            "src/modules/launch_jarvis.py",
+        ]
         
         # Configuration files
-        config_files = ["requirements.txt", "README.md", "LICENSE"]
+        config_files = ["requirements.txt", "README.md", "SECURITY.md"]
         
         # Create source package
         source_package = self.build_dir / "jarvis_source"
@@ -57,8 +60,9 @@ class JarvisInstallerBuilder:
         
         # Copy main files
         for file in main_files:
-            if Path(file).exists():
-                shutil.copy2(file, source_package / file)
+            src_path = Path(file)
+            if src_path.exists():
+                shutil.copy2(src_path, source_package / src_path.name)
                 print(f"  ✓ {file}")
         
         # Copy source directories
@@ -128,14 +132,14 @@ python3 launch_jarvis.py
             "--clean",
             "--noconfirm",
             "--add-data=MAIN_JARVIS_SOFTWARE/src:src",
-            "--add-data=jarvis.py:.",
+            "--add-data=MAIN_JARVIS_SOFTWARE/jarvis.py:.",
             "--hidden-import=PyQt5",
             "--hidden-import=pygame",
             "--hidden-import=speech_recognition",
             "--hidden-import=pyttsx3",
             "--hidden-import=gtts",
             "--hidden-import=requests",
-            "jarvisgui.py"
+            "MAIN_JARVIS_SOFTWARE/jarvisgui.py"
         ]
         
         try:
@@ -305,7 +309,7 @@ Description: JARVIS MARK I - Ultimate AI Assistant
         """Create README file"""
         print("📄 Creating documentation...")
         
-        readme_content = '''# JARVIS MARK I - Ultimate Edition
+        readme_content = f'''# JARVIS MARK I - Ultimate Edition
 
 ## 🤖 Complete AI Assistant with Iron Man HUD
 
@@ -355,7 +359,7 @@ Email: support@singhindustries.ai
 
 ### License
 Proprietary - All rights reserved
-© 2024 Singh Industries
+© {datetime.now().year} Singh Industries
 '''
         
         readme_file = self.installer_dir / "README.txt"
