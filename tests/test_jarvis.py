@@ -596,6 +596,34 @@ class TestStreamingPipeline(unittest.TestCase):
         self.assertTrue(self.dj.handle_clap_shutdown_confirmation())
         self.assertTrue(self.dj.shutdown_requested)
 
+    def test_query_stream_utf8_hindi_punjabi_no_mojibake(self):
+        import json
+
+        # Includes Devanagari chars with UTF-8 0x85 byte (अ, उ, ए) and Gurmukhi Punjabi
+        chunks_text = [
+            "हाँ बिल्कुल! ",
+            "ERP एक सॉफ्टवेयर सिस्टम है। ",
+            "अच्छा उदहारण और एक शेड्यूल: ",
+            "ਸਤਿ ਸ੍ਰੀ ਅਕਾਲ!",
+        ]
+        raw_sse_lines = [
+            f"data: {json.dumps({'choices': [{'delta': {'content': txt}}]}, ensure_ascii=False)}".encode("utf-8")
+            for txt in chunks_text
+        ] + [b"data: [DONE]"]
+
+        fake_resp = MagicMock()
+        fake_resp.encoding = "ISO-8859-1"  # Requests default for text/event-stream without charset
+        fake_resp.raise_for_status = MagicMock()
+        fake_resp.iter_lines.side_effect = lambda decode_unicode=False: raw_sse_lines
+        fake_ctx = MagicMock()
+        fake_ctx.__enter__.return_value = fake_resp
+        fake_ctx.__exit__.return_value = False
+        self.dj.ai.session.post = MagicMock(return_value=fake_ctx)
+
+        out = self.dj.ai.query_stream("ERP बताओ", language_hint="hi")
+        self.assertEqual(out, "".join(chunks_text).strip())
+        self.assertNotIn("à¤", out)
+
 
 if __name__ == "__main__":
     unittest.main()

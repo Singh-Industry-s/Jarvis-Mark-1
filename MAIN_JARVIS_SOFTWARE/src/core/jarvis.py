@@ -2053,6 +2053,7 @@ MULTILINGUAL INTELLIGENCE:
                 timeout=self.config.get('ai_timeout', 12)
             )
             response.raise_for_status()
+            response.encoding = "utf-8"
 
             ai_response = response.json()['choices'][0]['message']['content']
             ai_response = self._filter_identity_violations(ai_response)
@@ -2093,10 +2094,14 @@ MULTILINGUAL INTELLIGENCE:
                 stream=True,
             ) as resp:
                 resp.raise_for_status()
-                for raw_line in resp.iter_lines(decode_unicode=True):
+                resp.encoding = "utf-8"
+                for raw_bytes in resp.iter_lines(decode_unicode=False):
                     if cancel_event and cancel_event.is_set():
                         break
-                    if not raw_line or not raw_line.startswith("data:"):
+                    if not raw_bytes:
+                        continue
+                    raw_line = raw_bytes.decode("utf-8", errors="replace") if isinstance(raw_bytes, (bytes, bytearray)) else raw_bytes
+                    if not raw_line.startswith("data:"):
                         continue
                     data_str = raw_line[5:].strip()
                     if data_str == "[DONE]":
