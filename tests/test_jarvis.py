@@ -89,9 +89,13 @@ class TestJarvisBackend(unittest.TestCase):
         self.assertNotIn("[[emph", spoken_linux)
 
     def test_set_voice_case_insensitive_macos(self):
-        res = self.dj.enhanced_speech_manager.set_voice("samantha")
-        self.assertIn("Samantha", res)
-        self.assertEqual(self.dj.enhanced_speech_manager.current_voice, "Samantha")
+        res = self.dj.enhanced_speech_manager.set_voice("rishi")
+        self.assertIn("Rishi", res)
+        self.assertEqual(self.dj.enhanced_speech_manager.current_voice, "Rishi")
+        # Female voices must be strictly rejected
+        rejected = self.dj.enhanced_speech_manager.set_voice("samantha")
+        self.assertIn("disabled", rejected.lower())
+        self.assertEqual(self.dj.enhanced_speech_manager.current_voice, "Rishi")
 
     def test_stop_music_not_intercepted_as_session_end(self):
         self.dj.music_controller.stop = MagicMock(return_value="Playback stopped, sir.")
@@ -516,6 +520,81 @@ class TestStreamingPipeline(unittest.TestCase):
         self.assertIsNotNone(metrics["first_token_ms"])
         self.assertIsNotNone(metrics["first_audio_ms"])
         self.assertIsNotNone(metrics["total_ms"])
+
+    def test_male_only_voices_and_punjabi_detection_and_transliteration(self):
+        avail = self.dj.enhanced_speech_manager.get_available_voices()
+        for female in ("Samantha", "Veena", "Lekha", "Victoria", "Monica", "Anna", "Alice"):
+            self.assertNotIn(female, avail)
+        self.assertIn("Daniel", avail)
+        self.assertIn("Rishi", avail)
+
+        ld = self.dj.language_detector
+        self.assertEqual(ld.detect_style("Hello, open VS Code please"), "en")
+        self.assertEqual(ld.detect_style("आज मौसम कैसा है"), "hi")
+        self.assertEqual(ld.detect_style("kya haal hai bhai aaj kya plan hai"), "hinglish")
+        self.assertEqual(ld.detect_style("ਸਤਿ ਸ੍ਰੀ ਅਕਾਲ, ਕੀ ਹਾਲ ਹੈ?"), "pa")
+        self.assertEqual(ld.detect_style("Sat sri akal paaji kiddan tussi"), "pa")
+
+        roman_hi = jarvis.EnhancedSpeechManager._transliterate_indic_to_roman("नमस्ते")
+        self.assertTrue(len(roman_hi) >= 4 and roman_hi.isascii())
+        roman_pa = jarvis.EnhancedSpeechManager._transliterate_indic_to_roman("ਸਤਿ ਸ੍ਰੀ")
+        self.assertTrue(len(roman_pa) >= 4 and roman_pa.isascii())
+
+    def test_audio_zcr_noise_rejection_and_listening_analyzer(self):
+        import numpy as np
+
+        eng = jarvis.AudioInputEngine(self.dj.config)
+        eng.noise_floor = 200.0
+        # 1. Low-frequency DC/rumble (ZCR ~ 0.0) should be rejected even with high RMS
+        rumble = (np.ones(480, dtype=np.int16) * 2000).tobytes()
+        self.assertFalse(eng._is_speech_like(rumble, 2000.0, 560.0))
+
+        # 2. Extreme high-frequency Nyquist buzz (ZCR ~ 1.0) should be rejected
+        alternating = np.array([2000 if i % 2 == 0 else -2000 for i in range(480)], dtype=np.int16).tobytes()
+        self.assertFalse(eng._is_speech_like(alternating, 2000.0, 560.0))
+
+        # 3. Speech-band sine wave (~1kHz at 16kHz -> ZCR ~ 0.125) should be accepted
+        t = np.arange(480) / 16000.0
+        speech_wave = (np.sin(2 * np.pi * 1000 * t) * 2200).astype(np.int16).tobytes()
+        self.assertTrue(eng._is_speech_like(speech_wave, 1555.0, 560.0))
+
+        # 4. ListeningAnalyzer tracks low-confidence vs recognized sessions
+        self.dj.recognizer = MagicMock()
+        self.dj.recognizer.recognize_google.return_value = {"alternative": [{"transcript": "um", "confidence": 0.25}]}
+        # Patch audio_engine (may be None in sandbox with no mic)
+        if not self.dj.audio_engine:
+            self.dj.audio_engine = MagicMock()
+        self.dj.audio_engine.last_capture_meta = {"speech_detected": True, "noise_interfered": True, "snr_db": 4.2}
+        self.assertIsNone(self.dj._recognize_audio(object()))
+        self.assertTrue(self.dj.last_unclear_speech)
+        self.assertEqual(self.dj.listening_analyzer.get_recent(1)[0]["failed_reason"], "low_confidence")
+
+        self.dj.recognizer.recognize_google.return_value = {"alternative": [{"transcript": "open chrome", "confidence": 0.94}]}
+        self.assertEqual(self.dj._recognize_audio(object()), "open chrome")
+        self.assertFalse(self.dj.last_unclear_speech)
+
+    def test_clap_shutdown_confirmation_positive_negative_unclear(self):
+        C = jarvis.ConfirmationClassifier
+        for pos in ("yes", "yeah", "haan", "haan ji", "hanji", "sure", "okay", "go ahead", "turn off", "shut down"):
+            self.assertEqual(C.classify(pos), "positive", msg=pos)
+        for neg in ("no", "nahi", "nahi ji", "don't", "not now", "cancel", "continue", "no, don't turn off"):
+            self.assertEqual(C.classify(neg), "negative", msg=neg)
+        for unc in ("", "maybe", "hmm", "what"):
+            self.assertEqual(C.classify(unc), "unclear", msg=unc)
+
+        spoken = []
+        self.dj.speak = lambda text, **kw: spoken.append(text) or False
+        self.dj.listen = MagicMock(side_effect=["nahi ji"])
+        self.assertFalse(self.dj.handle_clap_shutdown_confirmation())
+        self.assertIn("Should I turn myself off?", spoken[0])
+
+        self.dj.listen = MagicMock(side_effect=["unclear gibberish", "still unclear"])
+        self.assertFalse(self.dj.handle_clap_shutdown_confirmation())
+        self.assertFalse(self.dj.shutdown_requested)
+
+        self.dj.listen = MagicMock(side_effect=["haan ji"])
+        self.assertTrue(self.dj.handle_clap_shutdown_confirmation())
+        self.assertTrue(self.dj.shutdown_requested)
 
 
 if __name__ == "__main__":

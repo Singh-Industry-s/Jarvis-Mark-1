@@ -518,6 +518,7 @@ class JarvisBackendIntegrator(QThread):
     tts_level_changed = pyqtSignal(float)
     language_detected = pyqtSignal(str)
     conversations_updated = pyqtSignal()
+    shutdown_requested = pyqtSignal()
 
     def __init__(self):
         super().__init__()
@@ -662,6 +663,7 @@ class JarvisBackendIntegrator(QThread):
 
     def _handle_double_clap_activation(self):
         logger.info("👏 Double-clap activation detected!")
+        self._greeted = True
         self.double_clap_detected.emit()
         self.jarvis_instance.active_session = True
         greeting = "Yes, I'm here! What can I do for you?"
@@ -705,10 +707,18 @@ class JarvisBackendIntegrator(QThread):
                             self.command_received.emit(command, saved_wav)
                             self.process_command_safe(command)
                         else:
-                            # If idle in continuous mode, also check quick double-clap window
-                            if clap_enabled and audio_eng and audio_eng.available:
-                                if audio_eng.detect_double_clap(timeout=0.55):
-                                    self._handle_double_clap_activation()
+                            if getattr(self.jarvis_instance, 'last_unclear_speech', False):
+                                self.jarvis_instance.last_unclear_speech = False
+                                repeat_msg = self.jarvis_instance.get_repeat_prompt()
+                                self.set_state("SPEAKING")
+                                self.jarvis_instance.speak(repeat_msg, language=getattr(self.jarvis_instance, 'last_user_language', 'en'))
+                                self.response_ready.emit(repeat_msg, "")
+                            elif clap_enabled and audio_eng and audio_eng.available:
+                                if audio_eng.detect_single_clap(timeout=0.35):
+                                    if self.jarvis_instance.handle_clap_shutdown_confirmation():
+                                        self.shutdown_requested.emit()
+                                        self.running = False
+                                        break
                             if self.current_state != "ONLINE":
                                 self.set_state("ONLINE")
                     else:
@@ -1187,13 +1197,13 @@ class SettingsDialog(QDialog):
         cfg = getattr(jarvis_core, 'config', None)
 
         self.lang_combo = QComboBox()
-        self.lang_combo.addItems(["auto", "en", "hi", "hinglish"])
+        self.lang_combo.addItems(["auto", "en", "hi", "hinglish", "pa"])
         if cfg:
             self.lang_combo.setCurrentText(cfg.get("language_mode", "auto"))
         layout.addRow("Language Mode:", self.lang_combo)
 
         self.voice_combo = QComboBox()
-        voices = ["Daniel", "Alex", "Rishi", "Samantha", "Veena"]
+        voices = ["Daniel", "Rishi", "Alex", "Fred"]
         if jarvis_core and hasattr(jarvis_core, 'enhanced_speech_manager'):
             voices = jarvis_core.enhanced_speech_manager.get_available_voices() or voices
         self.voice_combo.addItems(voices)
@@ -1774,7 +1784,7 @@ class IronManHUD(QMainWindow):
             self.arc_reactor.set_audio_level(level)
 
     def handle_language_detected(self, lang: str):
-        label_map = {"en": "ENGLISH", "hi": "HINDI", "hinglish": "HINGLISH", "auto": "AUTO"}
+        label_map = {"en": "ENGLISH", "hi": "HINDI", "hinglish": "HINGLISH", "pa": "PUNJABI", "auto": "AUTO"}
         self.lang_badge.setText(label_map.get(lang.lower(), lang.upper()))
 
     def on_core_clicked(self):
@@ -2000,6 +2010,10 @@ class JarvisUltimateApp:
         self.backend_integrator.connect_to_jarvis(self.jarvis_core)
 
         services = getattr(self.jarvis_core, 'services_ready', {})
+        cfg = getattr(self.jarvis_core, 'config', None)
+        if cfg and cfg.get('standby_on_launch', True) and cfg.get('double_clap_enabled', True) and services.get('mic', False):
+            self.backend_integrator.standby_mode = True
+        self.backend_integrator.shutdown_requested.connect(self.app.quit)
         self.splash_screen = StarkSplashScreen(self.sound_system, service_status=services)
         self.splash_screen.finished.connect(self._after_splash)
         self.backend_integrator.start()

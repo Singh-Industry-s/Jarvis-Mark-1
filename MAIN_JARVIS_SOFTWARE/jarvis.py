@@ -932,7 +932,7 @@ class ConversationManager:
 # ENHANCED LANGUAGE DETECTOR
 # ============================================================================
 class EnhancedLanguageDetector(LanguageDetector):
-    """Enhanced language detector with Hindi, English, and Hinglish support."""
+    """Enhanced language detector with English, Hindi, Hinglish, and Punjabi support."""
 
     # Common Romanized Hindi markers for Hinglish detection
     HINGLISH_MARKERS = {
@@ -952,11 +952,22 @@ class EnhancedLanguageDetector(LanguageDetector):
         'shukriya', 'dhanyawad', 'namaste', 'namaskar', 'arre', 'arey',
     }
 
+    # Common Romanized Punjabi markers for Punjabi detection
+    PUNJABI_MARKERS = {
+        'sat', 'sri', 'akal', 'kiddan', 'kiven', 'kithe', 'tussi', 'tuhada', 'tuhadi',
+        'sadda', 'saddi', 'sadde', 'assi', 'menu', 'mainu', 'tenu', 'tainu', 'ohnu',
+        'changa', 'changaa', 'vadiya', 'wadhiya', 'paaji', 'paji', 'veer', 'veere',
+        'yaara', 'oye', 'hanji', 'haanji', 'nahi', 'naio', 'ki', 'haal', 'gall',
+        'gal', 'das', 'dasso', 'karna', 'karde', 'kardi', 'punjab', 'punjabi',
+        'chahida', 'chahidi', 'hoyea', 'hoya', 'aiven', 'bada', 'boht', 'hor',
+    }
+
     def __init__(self):
         super().__init__()
         # Enhanced language support
         self.language_codes.update({
             'hinglish': 'hinglish',
+            'punjabi': 'pa',
             'hebrew': 'he', 'greek': 'el', 'hungarian': 'hu', 'czech': 'cs',
             'romanian': 'ro', 'bulgarian': 'bg', 'croatian': 'hr', 'serbian': 'sr',
             'slovak': 'sk', 'slovenian': 'sl', 'estonian': 'et', 'latvian': 'lv',
@@ -966,30 +977,32 @@ class EnhancedLanguageDetector(LanguageDetector):
 
         # Additional language patterns
         self.patterns.update({
+            'pa': r'[\u0A00-\u0A7F]',
             'el': r'[\u0370-\u03FF]',
             'he': r'[\u0590-\u05FF]',
         })
 
-        # TTS voices per language (platform-specific)
+        # Male-only TTS voices per language (platform-specific)
         self.tts_voices = {
-            'en': {'windows': 'HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech\\Voices\\Tokens\\TTS_MS_EN-US_ZIRA_11.0',
+            'en': {'windows': 'HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech\\Voices\\Tokens\\TTS_MS_EN-US_DAVID_11.0',
                   'macos': 'Daniel', 'linux': 'english'},
-            'hi': {'windows': '', 'macos': 'Lekha', 'linux': 'hindi'},
+            'hi': {'windows': '', 'macos': 'Rishi', 'linux': 'hindi'},
             'hinglish': {'windows': '', 'macos': 'Rishi', 'linux': 'hindi'},
-            'es': {'windows': 'HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech\\Voices\\Tokens\\TTS_MS_ES-ES_HELENA_11.0',
-                  'macos': 'Monica', 'linux': 'spanish'},
-            'fr': {'windows': 'HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech\\Voices\\Tokens\\TTS_MS_FR-FR_HORTENSE_11.0',
-                  'macos': 'Thomas', 'linux': 'french'},
-            'de': {'windows': 'HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech\\Voices\\Tokens\\TTS_MS_DE-DE_HEDDA_11.0',
-                  'macos': 'Anna', 'linux': 'german'},
-            'it': {'windows': 'HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech\\Voices\\Tokens\\TTS_MS_IT-IT_ELSA_11.0',
-                  'macos': 'Alice', 'linux': 'italian'},
+            'pa': {'windows': '', 'macos': 'Rishi', 'linux': 'punjabi'},
+            'es': {'windows': '', 'macos': 'Daniel', 'linux': 'spanish'},
+            'fr': {'windows': '', 'macos': 'Thomas', 'linux': 'french'},
+            'de': {'windows': '', 'macos': 'Daniel', 'linux': 'german'},
+            'it': {'windows': '', 'macos': 'Daniel', 'linux': 'italian'},
         }
 
     def detect_style(self, text: str) -> str:
-        """Detect conversational language style: 'hi', 'hinglish', or 'en' (or other ISO code)."""
+        """Detect conversational language style: 'pa', 'hi', 'hinglish', or 'en' (or other ISO code)."""
         if not text or not text.strip():
             return 'en'
+
+        has_gurmukhi = bool(re.search(r'[\u0A00-\u0A7F]', text))
+        if has_gurmukhi:
+            return 'pa'
 
         has_devanagari = bool(re.search(r'[\u0900-\u097F]', text))
         has_latin = bool(re.search(r'[A-Za-z]{2,}', text))
@@ -1001,24 +1014,29 @@ class EnhancedLanguageDetector(LanguageDetector):
 
         # Check other non-Latin scripts
         for lang_code, pattern in self.patterns.items():
-            if lang_code != 'hi' and re.search(pattern, text):
+            if lang_code not in ('hi', 'pa') and re.search(pattern, text):
                 return lang_code
 
-        # Check Romanized Hinglish tokens
+        # Check Romanized Punjabi vs Hinglish tokens
         tokens = re.findall(r"[a-zA-Z']+", text.lower())
         if tokens:
-            hits = sum(1 for tok in tokens if tok in self.HINGLISH_MARKERS)
+            pa_hits = sum(1 for tok in tokens if tok in self.PUNJABI_MARKERS)
+            hi_hits = sum(1 for tok in tokens if tok in self.HINGLISH_MARKERS)
+            if pa_hits >= 2 or (pa_hits >= 1 and pa_hits > hi_hits and any(
+                tok in {'kiddan', 'tussi', 'sadda', 'saddi', 'menu', 'mainu', 'tenu', 'tainu', 'punjabi', 'akal', 'vadiya', 'wadhiya', 'paaji', 'veere', 'chahida'}
+                for tok in tokens
+            )):
+                return 'pa'
             # Trigger hinglish if at least 2 markers or >= 25% of short utterances
-            if hits >= 2 or (len(tokens) <= 4 and hits >= 1):
+            if hi_hits >= 2 or (len(tokens) <= 4 and hi_hits >= 1):
                 return 'hinglish'
 
         return 'en'
 
     def detect_language(self, text: str) -> str:
-        """Return ISO language code ('hi' for Hindi/Hinglish with Devanagari, etc.)."""
+        """Return ISO language code ('pa', 'hi', 'hinglish', 'en', etc.)."""
         style = self.detect_style(text)
         if style == 'hinglish':
-            # For TTS/STT purposes, Devanagari-heavy text routes to 'hi', Romanized to 'hi' or 'en-IN'
             return 'hi' if re.search(r'[\u0900-\u097F]', text) else 'hinglish'
         return style
 
@@ -1337,72 +1355,119 @@ class EnhancedSpeechManager:
         self.human_like_mode = config.get('human_like_voice', True)
         self._init_tts()
     
+    MALE_VOICE_BLOCKLIST = {
+        'samantha', 'veena', 'lekha', 'victoria', 'monica', 'anna', 'alice',
+        'zira', 'hazel', 'helena', 'hortense', 'hedda', 'elsa', 'karen', 'moira', 'tessa',
+    }
+
+    _DEVANAGARI_MAP = {
+        'अ': 'a', 'आ': 'aa', 'इ': 'i', 'ई': 'ee', 'उ': 'u', 'ऊ': 'oo', 'ऋ': 'ri',
+        'ए': 'e', 'ऐ': 'ai', 'ओ': 'o', 'औ': 'au', 'अं': 'an', 'अः': 'aha',
+        'क': 'k', 'ख': 'kh', 'ग': 'g', 'घ': 'gh', 'ङ': 'ng',
+        'च': 'ch', 'छ': 'chh', 'ज': 'j', 'झ': 'jh', 'ञ': 'ny',
+        'ट': 't', 'ठ': 'th', 'ड': 'd', 'ढ': 'dh', 'ण': 'n',
+        'त': 't', 'थ': 'th', 'द': 'd', 'ध': 'dh', 'न': 'n',
+        'प': 'p', 'फ': 'ph', 'ब': 'b', 'भ': 'bh', 'म': 'm',
+        'य': 'y', 'र': 'r', 'ल': 'l', 'व': 'v', 'श': 'sh', 'ष': 'sh', 'स': 's', 'ह': 'h',
+        'क़': 'q', 'ख़': 'kh', 'ग़': 'gh', 'ज़': 'z', 'ड़': 'r', 'ढ़': 'rh', 'फ़': 'f',
+        'ा': 'aa', 'ि': 'i', 'ी': 'ee', 'ु': 'u', 'ू': 'oo', 'ृ': 'ri',
+        'े': 'e', 'ै': 'ai', 'ो': 'o', 'ौ': 'au', 'ं': 'n', 'ँ': 'n', 'ः': 'h', '्': '', '।': '.',
+    }
+
+    _GURMUKHI_MAP = {
+        'ਅ': 'a', 'ਆ': 'aa', 'ਇ': 'i', 'ਈ': 'ee', 'ਉ': 'u', 'ਊ': 'oo',
+        'ਏ': 'e', 'ਐ': 'ai', 'ਓ': 'o', 'ਔ': 'au',
+        'ਕ': 'k', 'ਖ': 'kh', 'ਗ': 'g', 'ਘ': 'gh', 'ਙ': 'ng',
+        'ਚ': 'ch', 'ਛ': 'chh', 'ਜ': 'j', 'ਝ': 'jh', 'ਞ': 'ny',
+        'ਟ': 't', 'ਠ': 'th', 'ਡ': 'd', 'ਢ': 'dh', 'ਣ': 'n',
+        'ਤ': 't', 'ਥ': 'th', 'ਦ': 'd', 'ਧ': 'dh', 'ਨ': 'n',
+        'ਪ': 'p', 'ਫ': 'ph', 'ਬ': 'b', 'ਭ': 'bh', 'ਮ': 'm',
+        'ਯ': 'y', 'ਰ': 'r', 'ਲ': 'l', 'ਵ': 'v', 'ੜ': 'r', 'ਸ਼': 'sh', 'ਸ': 's', 'ਹ': 'h',
+        'ਖ਼': 'kh', 'ਗ਼': 'gh', 'ਜ਼': 'z', 'ਫ਼': 'f', 'ਲ਼': 'l',
+        'ਾ': 'aa', 'ਿ': 'i', 'ੀ': 'ee', 'ੁ': 'u', 'ੂ': 'oo',
+        'ੇ': 'e', 'ੈ': 'ai', 'ੋ': 'o', 'ੌ': 'au', 'ੰ': 'n', 'ਂ': 'n', 'ੱ': '', '੍': '', '।': '.',
+    }
+
+    _DEV_CONSONANTS = set('कखगघङचछजझञटठडढणतथदधनपफबभमयरलवशषसहक़ख़ग़ज़ड़ढ़फ़')
+    _GUR_CONSONANTS = set('ਕਖਗਘਙਚਛਜਝਞਟਠਡਢਣਤਥਦਧਨਪਫਬਭਮਯਰਲਵੜਸਹ')
+    _INDIC_MATRAS = set('ािीुूृेैोौ्ਾਿੀੁੂੇੈੋੌ੍')
+
+    @classmethod
+    def _transliterate_indic_to_roman(cls, text: str) -> str:
+        """Convert Devanagari/Gurmukhi text to phonetic Roman script for male Indian-English TTS."""
+        if not re.search(r'[\u0900-\u097F\u0A00-\u0A7F]', text):
+            return text
+        out = []
+        n = len(text)
+        for i, ch in enumerate(text):
+            nxt = text[i + 1] if i + 1 < n else ''
+            if ch in cls._DEVANAGARI_MAP:
+                mapped = cls._DEVANAGARI_MAP[ch]
+                out.append(mapped)
+                if ch in cls._DEV_CONSONANTS and nxt not in cls._INDIC_MATRAS and nxt not in (' ', '', '.', ',', '!', '?', '।'):
+                    out.append('a')
+            elif ch in cls._GURMUKHI_MAP:
+                mapped = cls._GURMUKHI_MAP[ch]
+                out.append(mapped)
+                if ch in cls._GUR_CONSONANTS and nxt not in cls._INDIC_MATRAS and nxt not in (' ', '', '.', ',', '!', '?', '।'):
+                    out.append('a')
+            else:
+                out.append(ch)
+        return ''.join(out)
+
     def _init_tts(self):
-        """Initialize TTS with human-like voice settings"""
+        """Initialize TTS with strict male-only human-like voice settings."""
         if self.os_type == OSType.WINDOWS and PYTTSX3_AVAILABLE:
             try:
                 import pyttsx3
                 self.tts_engine = pyttsx3.init()
-                
-                # Enhanced voice settings for human-like speech
-                rate = 180 if self.human_like_mode else 200
-                volume = 0.95
+                rate = 185 if self.human_like_mode else 200
                 self.tts_engine.setProperty('rate', rate)
-                self.tts_engine.setProperty('volume', volume)
-                
-                # Get available voices
+                self.tts_engine.setProperty('volume', 0.95)
                 voices = self.tts_engine.getProperty('voices')
-                self.available_voices = {i: {'id': v.id, 'name': v.name, 'gender': 'male' if 'male' in v.name.lower() else 'female'} 
-                                        for i, v in enumerate(voices)}
-                
-                # Prefer human-like voices
-                preferred_voices = ['David', 'Zira', 'Mark', 'Hazel']
+                # Filter out female voices strictly
+                self.available_voices = {
+                    i: {'id': v.id, 'name': v.name, 'gender': 'male'}
+                    for i, v in enumerate(voices)
+                    if not any(f in v.name.lower() for f in self.MALE_VOICE_BLOCKLIST)
+                }
+                preferred_voices = ['David', 'Mark', 'Rishi', 'Daniel']
                 selected_voice = None
-                
                 for voice in self.available_voices.values():
-                    if any(pref in voice['name'] for pref in preferred_voices):
+                    if any(pref.lower() in voice['name'].lower() for pref in preferred_voices):
                         selected_voice = voice['id']
                         break
-                
                 if selected_voice:
                     self.tts_engine.setProperty('voice', selected_voice)
-                elif voices:
-                    self.tts_engine.setProperty('voice', voices[0].id)
-                
-                print(f"✓ Windows TTS initialized with {len(voices)} voices")
-                
+                elif self.available_voices:
+                    first_male = next(iter(self.available_voices.values()))
+                    self.tts_engine.setProperty('voice', first_male['id'])
+                print(f"✓ Windows Male TTS initialized with {len(self.available_voices)} male voices")
             except Exception as e:
                 logger.error(f"TTS init error: {e}")
                 self.tts_engine = None
-        
+
         elif self.os_type == OSType.DARWIN:
-            # macOS has high-quality voices
             self.macos_voices = self._get_macos_voices()
-            
-            # Daniel is high-quality male voice, Samantha is high-quality female voice
             voice_pref = self.config.get('tts_voice', 'Daniel')
-            if voice_pref in self.macos_voices:
+            if voice_pref in self.macos_voices and voice_pref.lower() not in self.MALE_VOICE_BLOCKLIST:
                 self.current_voice = voice_pref
             else:
-                self.current_voice = 'Daniel'  # High-quality default
-            print(f"✓ macOS TTS initialized (Voice: {self.current_voice})")
-        
+                self.current_voice = 'Daniel'
+                self.config.set('tts_voice', 'Daniel')
+            print(f"✓ macOS Male TTS initialized (Voice: {self.current_voice})")
+
         elif self.os_type == OSType.LINUX:
-            # Linux - check for multiple TTS engines
             self._init_linux_tts()
-    
+
     def _get_macos_voices(self) -> Dict[str, Dict]:
-        """Get macOS voices with quality ratings"""
+        """Get macOS male voices only (no female voices)."""
         return {
             'Daniel': {'quality': 'premium', 'gender': 'male', 'language': 'en'},
-            'Samantha': {'quality': 'premium', 'gender': 'female', 'language': 'en'},
+            'Rishi': {'quality': 'enhanced', 'gender': 'male', 'language': 'en-IN'},
             'Alex': {'quality': 'enhanced', 'gender': 'male', 'language': 'en'},
-            'Rishi': {'quality': 'standard', 'gender': 'male', 'language': 'en-IN'},
-            'Veena': {'quality': 'standard', 'gender': 'female', 'language': 'en-IN'},
-            'Monica': {'quality': 'premium', 'gender': 'female', 'language': 'es-ES'},
+            'Fred': {'quality': 'standard', 'gender': 'male', 'language': 'en'},
             'Thomas': {'quality': 'premium', 'gender': 'male', 'language': 'fr-FR'},
-            'Anna': {'quality': 'premium', 'gender': 'female', 'language': 'de-DE'},
-            'Alice': {'quality': 'premium', 'gender': 'female', 'language': 'it-IT'},
         }
     
     def _init_linux_tts(self):
@@ -1606,18 +1671,18 @@ class EnhancedSpeechManager:
                     except Exception as e:
                         logger.error(f"Windows TTS error: {e}")
 
-                # MACOS TTS
+                # MACOS TTS (Strict Male-Only Routing: Daniel for English, Rishi for Hindi/Hinglish/Punjabi)
                 elif self.os_type == OSType.DARWIN:
                     try:
-                        if language in ('hi', 'hinglish') and GTTS_AVAILABLE:
-                            clean_for_gtts = re.sub(r'\[\[.*?\]\]', '', processed_text).strip()
-                            if self._speak_gtts_interruptible(clean_for_gtts, language, save_audio_path):
-                                return
+                        is_indic = language in ('hi', 'hinglish', 'pa')
+                        voice = 'Rishi' if (is_indic and 'Rishi' in self.macos_voices) else self.current_voice
+                        if voice.lower() in self.MALE_VOICE_BLOCKLIST:
+                            voice = 'Daniel'
 
-                        voice = 'Rishi' if language in ('hi', 'hinglish') and 'Rishi' in self.macos_voices else self.current_voice
+                        spoken_text = self._transliterate_indic_to_roman(processed_text) if is_indic else processed_text
                         spoken = (
-                            processed_text.replace(',', ',[[slnc 75]]').replace('.', '.[[slnc 140]]')
-                            if human_like else processed_text
+                            spoken_text.replace(',', ',[[slnc 60]]').replace('.', '.[[slnc 110]]')
+                            if human_like else spoken_text
                         )
                         if save_audio_path:
                             out_aiff = Path(save_audio_path).with_suffix('.aiff')
@@ -1769,8 +1834,8 @@ class EnhancedSpeechManager:
             # Convert percentages to natural speech
             cleaned = re.sub(r'(\d+)%', r'\1 percent', cleaned)
             
-            # macOS say-specific speech synthesis tags (only for English 'say', not gTTS)
-            if self.os_type == OSType.DARWIN and language not in ('hi', 'hinglish'):
+            # macOS say-specific speech synthesis tags (only for English 'say', not Indic)
+            if self.os_type == OSType.DARWIN and language not in ('hi', 'hinglish', 'pa'):
                 cleaned = cleaned.replace('...', '... [[slnc 200]]')
                 cleaned = cleaned.replace(' - ', ', [[slnc 80]] ')
                 emphasis_words = ['important', 'critical', 'urgent', 'warning', 'alert']
@@ -1796,13 +1861,15 @@ class EnhancedSpeechManager:
             return "Voice not found. Use 'list voices' to see available options."
         
         elif self.os_type == OSType.DARWIN:
+            if voice_name.strip().lower() in self.MALE_VOICE_BLOCKLIST:
+                return f"Female voice '{voice_name}' is disabled; JARVIS uses male voices only ({', '.join(self.macos_voices.keys())})."
             voice_lookup = {name.lower(): name for name in self.macos_voices}
             matched_voice = voice_lookup.get(voice_name.strip().lower())
             if matched_voice:
                 self.current_voice = matched_voice
                 self.config.set('tts_voice', matched_voice)
                 return f"Voice changed to {matched_voice}, sir."
-            return f"Voice '{voice_name}' not available. Available voices: {', '.join(self.macos_voices.keys())}"
+            return f"Voice '{voice_name}' not available. Available male voices: {', '.join(self.macos_voices.keys())}"
         
         return "Voice change not supported on this platform."
     
@@ -1888,13 +1955,15 @@ class AIInterface:
         current_dt_str = datetime.now().strftime("%A, %B %d, %Y at %I:%M %p")
         lang_instruction = (
             "Match the user's language and style automatically: reply in English if they speak English, "
-            "natural Hindi (Devanagari) if they speak pure Hindi, and natural Hinglish if they mix Hindi and English. "
-            "Understand technical English terms inside Hindi/Hinglish sentences seamlessly."
+            "natural Hindi if they speak Hindi, natural Punjabi if they speak Punjabi, and natural Hinglish if they mix Hindi and English. "
+            "Understand technical English terms inside Hindi/Hinglish/Punjabi sentences seamlessly."
         )
         if language_hint == "hi":
             lang_instruction = "The user is speaking Hindi. Reply naturally in conversational Hindi."
         elif language_hint == "hinglish":
             lang_instruction = "The user is speaking Hinglish (Hindi + English mix). Reply naturally in conversational Hinglish."
+        elif language_hint == "pa":
+            lang_instruction = "The user is speaking Punjabi. Reply naturally in conversational Punjabi (Gurmukhi or Romanized Punjabi)."
         elif language_hint == "en":
             lang_instruction = "The user is speaking English. Reply naturally in conversational English."
 
@@ -3579,6 +3648,14 @@ class AudioInputEngine:
         self._stream = None
         self._lock = threading.Lock()
         self.audio_level_callback = None
+        self._last_clap_trigger_time = 0.0
+        self.last_capture_meta: Dict[str, Any] = {
+            "speech_detected": False,
+            "noise_interfered": False,
+            "snr_db": 0.0,
+            "duration_s": 0.0,
+            "avg_rms": 0.0,
+        }
         self._init_pyaudio()
 
     def _init_pyaudio(self):
@@ -3622,9 +3699,27 @@ class AudioInputEngine:
         samples = self._np.frombuffer(data, dtype=self._np.int16).astype(self._np.float32)
         if samples.size == 0:
             return 0.0, 0.0
+        samples = samples - self._np.mean(samples)  # DC-offset removal
         rms = float(self._np.sqrt(self._np.mean(samples * samples)))
         peak = float(self._np.max(self._np.abs(samples)))
         return rms, peak
+
+    def _frame_zcr(self, data: bytes) -> float:
+        """Zero-crossing rate (0.0 to 1.0) to separate human speech from rumble/hiss."""
+        samples = self._np.frombuffer(data, dtype=self._np.int16).astype(self._np.float32)
+        if samples.size < 2:
+            return 0.0
+        samples = samples - self._np.mean(samples)
+        signs = self._np.signbit(samples)
+        crossings = self._np.sum(signs[1:] != signs[:-1])
+        return float(crossings) / float(samples.size - 1)
+
+    def _is_speech_like(self, data: bytes, rms: float, speech_thresh: float) -> bool:
+        """Verify both energy above noise floor and human-speech spectral ZCR band."""
+        if rms < speech_thresh:
+            return False
+        zcr = self._frame_zcr(data)
+        return 0.012 <= zcr <= 0.45
 
     def is_clap_frame(self, data: bytes, sensitivity: float = 1.0) -> bool:
         """Detect a sharp percussive clap transient (high peak + high crest factor)."""
@@ -3632,9 +3727,45 @@ class AudioInputEngine:
         if rms <= 0.0:
             return False
         sens = max(0.4, min(2.0, float(sensitivity)))
-        peak_thresh = max(self.noise_floor * 7.5, 3200.0) / sens
+        peak_thresh = max(self.noise_floor * 8.0, 3400.0) / sens
         crest_factor = peak / max(rms, 1.0)
-        return peak >= peak_thresh and crest_factor >= 3.2
+        return peak >= peak_thresh and crest_factor >= 3.3
+
+    def detect_single_clap(self, timeout: float = 0.35, cooldown: float = 2.5, cancel_event: Optional[threading.Event] = None) -> bool:
+        """Detect a genuine isolated clap with cooldown & post-clap decay check to avoid speech false triggers."""
+        if not self.available or not self.config.get('clap_shutdown_enabled', True):
+            return False
+        now = time.time()
+        if now - self._last_clap_trigger_time < cooldown:
+            return False
+        with self._lock:
+            stream = self._stream if (self._stream and self._stream.is_active()) else self._open_stream()
+            if not stream:
+                return False
+            sensitivity = float(self.config.get('clap_sensitivity', 1.0))
+            max_frames = max(4, int(timeout * 1000 / self.FRAME_DURATION_MS))
+            for idx in range(max_frames):
+                if cancel_event and cancel_event.is_set():
+                    return False
+                try:
+                    data = stream.read(self.CHUNK_SIZE, exception_on_overflow=False)
+                except Exception:
+                    return False
+                if self.is_clap_frame(data, sensitivity):
+                    # Verify percussive decay (next 2 frames drop below sustained speech/clap peak)
+                    decayed = True
+                    for _ in range(2):
+                        try:
+                            nxt = stream.read(self.CHUNK_SIZE, exception_on_overflow=False)
+                            _, nxt_peak = self._frame_stats(nxt)
+                            if nxt_peak > max(self.noise_floor * 7.0, 3200.0):
+                                decayed = False
+                        except Exception:
+                            break
+                    if decayed:
+                        self._last_clap_trigger_time = time.time()
+                        return True
+            return False
 
     def detect_double_clap(self, timeout: float = 0.85, cancel_event: Optional[threading.Event] = None) -> bool:
         """Low-CPU passive listener for two consecutive claps within 0.16s–0.85s."""
@@ -3730,6 +3861,14 @@ class AudioInputEngine:
 
             wait_count = 0
             phrase_count = 0
+            speech_rms_vals: List[float] = []
+            self.last_capture_meta = {
+                "speech_detected": False,
+                "noise_interfered": self.noise_floor > 900.0,
+                "snr_db": 0.0,
+                "duration_s": 0.0,
+                "avg_rms": 0.0,
+            }
             try:
                 while True:
                     if cancel_event and cancel_event.is_set():
@@ -3754,11 +3893,12 @@ class AudioInputEngine:
                             self.noise_floor = 0.95 * self.noise_floor + 0.05 * max(140.0, rms)
                             speech_thresh = max(self.noise_floor * 2.8, 420.0)
 
-                        if rms >= speech_thresh:
+                        if self._is_speech_like(data, rms, speech_thresh):
                             speech_onset_count += 1
-                            if speech_onset_count >= 4:  # ~120ms sustained onset prevents room-noise triggers
+                            if speech_onset_count >= 4:  # ~120ms sustained speech-like onset prevents room-noise triggers
                                 speech_started = True
                                 voiced_frames.extend(pre_roll)
+                                speech_rms_vals.append(rms)
                                 if on_speech_start:
                                     on_speech_start()
                         else:
@@ -3771,6 +3911,7 @@ class AudioInputEngine:
                         phrase_count += 1
                         if rms >= speech_thresh * 0.75:
                             silence_frames = 0
+                            speech_rms_vals.append(rms)
                         else:
                             silence_frames += 1
 
@@ -3783,11 +3924,26 @@ class AudioInputEngine:
             if len(voiced_frames) < 18:
                 return None
 
+            avg_rms = float(sum(speech_rms_vals) / max(1, len(speech_rms_vals)))
+            snr_db = 20.0 * math.log10(max(avg_rms, 1.0) / max(self.noise_floor, 1.0))
+            self.last_capture_meta = {
+                "speech_detected": True,
+                "noise_interfered": snr_db < 6.5 or self.noise_floor > 900.0,
+                "snr_db": round(snr_db, 1),
+                "duration_s": round(len(voiced_frames) * self.FRAME_DURATION_MS / 1000.0, 2),
+                "avg_rms": round(avg_rms, 1),
+            }
+
             raw_pcm = b"".join(voiced_frames)
+            # Remove DC offset across captured utterance for cleaner STT
+            pcm_arr = self._np.frombuffer(raw_pcm, dtype=self._np.int16).astype(self._np.float32)
+            if pcm_arr.size > 0:
+                pcm_arr = self._np.clip(pcm_arr - self._np.mean(pcm_arr), -32768, 32767).astype(self._np.int16)
+                raw_pcm = pcm_arr.tobytes()
             return sr.AudioData(raw_pcm, self.SAMPLE_RATE, 2)
 
     def detect_barge_in(self, stop_check) -> bool:
-        """Monitor mic during TTS playback; returns True if sustained user speech is detected."""
+        """Monitor mic during TTS playback; returns True if sustained speech or clap is detected."""
         if not self.available:
             return False
         with self._lock:
@@ -3796,14 +3952,17 @@ class AudioInputEngine:
                 return False
             mult = float(self.config.get('barge_in_threshold', 2.4))
             barge_thresh = max(self.noise_floor * mult, 550.0)
+            sensitivity = float(self.config.get('clap_sensitivity', 1.0))
             consecutive = 0
             while stop_check():
                 try:
                     data = stream.read(self.CHUNK_SIZE, exception_on_overflow=False)
                 except Exception:
                     return False
+                if self.config.get('clap_shutdown_enabled', True) and self.is_clap_frame(data, sensitivity):
+                    return True
                 rms, _ = self._frame_stats(data)
-                if rms >= barge_thresh:
+                if self._is_speech_like(data, rms, barge_thresh):
                     consecutive += 1
                     if consecutive >= 6:  # ~180ms sustained speech
                         return True
@@ -3828,6 +3987,92 @@ class AudioInputEngine:
                 self._pa = None
 
 
+class ListeningAnalyzer:
+    """Lightweight per-session diagnostic tracker for speech recognition quality & noise interference."""
+
+    def __init__(self, maxlen: int = 100):
+        self.records: deque = deque(maxlen=maxlen)
+
+    def record(
+        self,
+        heard_text: Optional[str],
+        confidence: float = 0.0,
+        meaningful_speech: bool = False,
+        noise_interfered: bool = False,
+        sentence_complete: bool = True,
+        intent_understood: bool = True,
+        failed_reason: str = "",
+        snr_db: float = 0.0,
+        recognition_ms: float = 0.0,
+    ) -> Dict[str, Any]:
+        entry = {
+            "timestamp": datetime.now().isoformat(),
+            "heard_text": heard_text or "",
+            "failed_reason": failed_reason,
+            "confidence": round(float(confidence), 3),
+            "meaningful_speech": bool(meaningful_speech),
+            "noise_interfered": bool(noise_interfered),
+            "sentence_complete": bool(sentence_complete),
+            "intent_understood": bool(intent_understood),
+            "snr_db": round(float(snr_db), 1),
+            "recognition_ms": round(float(recognition_ms), 1),
+        }
+        self.records.append(entry)
+        return entry
+
+    def get_recent(self, limit: int = 10) -> List[Dict[str, Any]]:
+        return list(self.records)[-limit:]
+
+    def get_summary(self) -> Dict[str, Any]:
+        total = len(self.records)
+        if total == 0:
+            return {"total": 0, "recognized": 0, "avg_confidence": 0.0, "noise_events": 0}
+        recognized = sum(1 for r in self.records if r["heard_text"])
+        avg_conf = sum(r["confidence"] for r in self.records) / total
+        noise_events = sum(1 for r in self.records if r["noise_interfered"])
+        return {
+            "total": total,
+            "recognized": recognized,
+            "avg_confidence": round(avg_conf, 3),
+            "noise_events": noise_events,
+        }
+
+
+class ConfirmationClassifier:
+    """Classify multilingual shutdown confirmations (English, Hindi, Hinglish, Punjabi)."""
+
+    POSITIVE_PHRASES = (
+        "haan ji", "haanji", "hanji", "go ahead", "turn off", "shut down",
+        "kar do", "band karo", "yes", "yeah", "yep", "yup", "haan", "han",
+        "sure", "okay", "ok", "bilkul", "aaho", "shutdown",
+    )
+    NEGATIVE_PHRASES = (
+        "nahi ji", "not now", "do not", "rehne do", "don't", "dont",
+        "no", "nope", "nah", "nahi", "nhi", "cancel", "continue",
+        "mat", "ruko", "rehndo", "naa", "stay",
+    )
+
+    @classmethod
+    def classify(cls, text: Optional[str]) -> str:
+        """Return 'positive', 'negative', or 'unclear'."""
+        if not text or not text.strip():
+            return "unclear"
+        tl = re.sub(r"[^\w\s']", " ", text.lower()).strip()
+        if not tl:
+            return "unclear"
+
+        # Check negative phrases first so "no, don't turn off" never triggers shutdown
+        for phrase in cls.NEGATIVE_PHRASES:
+            if re.search(rf"\b{re.escape(phrase)}\b", tl):
+                return "negative"
+
+        for phrase in cls.POSITIVE_PHRASES:
+            if re.search(rf"\b{re.escape(phrase)}\b", tl):
+                return "positive"
+
+        return "unclear"
+
+
 # ============================================================================
 # JARVIS MARK I ENHANCED
 # ============================================================================
@@ -3846,6 +4091,9 @@ class JarvisMarkIEnhanced:
         self.response_cache = {}  # Cache common responses
         self.command_blacklist = []  # Commands to ignore
         self.min_command_length = 3
+        self.listening_analyzer = ListeningAnalyzer()
+        self.last_unclear_speech = False
+        self.shutdown_requested = False
         
         # Initialize core systems
         self.config = ConfigManager()
@@ -4066,13 +4314,15 @@ class JarvisMarkIEnhanced:
         self.set_state(SystemState.INTERRUPTED)
 
     def _recognize_audio(self, audio) -> Optional[str]:
-        """Recognize speech across English, Hindi, and Hinglish."""
+        """Recognize speech across English, Hindi, Hinglish, and Punjabi with confidence & diagnostic tracking."""
         if not self.recognizer or audio is None:
             return None
 
         lang_mode = self.config.get('language_mode', 'auto')
         if lang_mode == 'hi':
             stt_lang = 'hi-IN'
+        elif lang_mode == 'pa' or self.last_user_language == 'pa':
+            stt_lang = 'pa-IN'
         elif lang_mode == 'en':
             stt_lang = 'en-US'
         elif lang_mode == 'hinglish' or self.last_user_language in ('hi', 'hinglish'):
@@ -4080,14 +4330,118 @@ class JarvisMarkIEnhanced:
         else:
             stt_lang = 'en-IN'
 
+        t0 = time.perf_counter()
+        meta = getattr(self.audio_engine, 'last_capture_meta', {}) if self.audio_engine else {}
+        snr_db = float(meta.get('snr_db', 0.0))
+        noise_interfered = bool(meta.get('noise_interfered', False))
+        meaningful_speech = bool(meta.get('speech_detected', True))
+        min_conf = float(self.config.get('min_stt_confidence', 0.45))
+
         try:
-            text = self.recognizer.recognize_google(audio, language=stt_lang)
-            return text.strip() if text else None
+            raw_res = self.recognizer.recognize_google(audio, language=stt_lang, show_all=True)
+            rec_ms = (time.perf_counter() - t0) * 1000.0
+
+            text = None
+            confidence = 0.0
+            if isinstance(raw_res, str):
+                text = raw_res.strip()
+                confidence = 0.90 if text else 0.0
+            elif isinstance(raw_res, dict) and raw_res.get('alternative'):
+                best = raw_res['alternative'][0]
+                text = (best.get('transcript') or '').strip()
+                confidence = float(best.get('confidence', 0.85 if text else 0.0))
+
+            if not text or confidence < min_conf:
+                self.last_unclear_speech = meaningful_speech
+                self.listening_analyzer.record(
+                    heard_text=text,
+                    confidence=confidence,
+                    meaningful_speech=meaningful_speech,
+                    noise_interfered=noise_interfered,
+                    sentence_complete=False,
+                    intent_understood=False,
+                    failed_reason="low_confidence" if text else "unrecognized",
+                    snr_db=snr_db,
+                    recognition_ms=rec_ms,
+                )
+                return None
+
+            self.last_unclear_speech = False
+            self.listening_analyzer.record(
+                heard_text=text,
+                confidence=confidence,
+                meaningful_speech=True,
+                noise_interfered=noise_interfered,
+                sentence_complete=len(text.split()) >= 1,
+                intent_understood=True,
+                snr_db=snr_db,
+                recognition_ms=rec_ms,
+            )
+            logger.info(f"[STT] stt_ms={rec_ms:.1f} conf={confidence:.2f} snr={snr_db:.1f}dB text={text[:40]!r}")
+            return text
         except sr.UnknownValueError:
+            rec_ms = (time.perf_counter() - t0) * 1000.0
+            self.last_unclear_speech = meaningful_speech
+            self.listening_analyzer.record(
+                heard_text="",
+                confidence=0.0,
+                meaningful_speech=meaningful_speech,
+                noise_interfered=noise_interfered,
+                sentence_complete=False,
+                intent_understood=False,
+                failed_reason="unknown_value",
+                snr_db=snr_db,
+                recognition_ms=rec_ms,
+            )
             return None
         except Exception as e:
+            rec_ms = (time.perf_counter() - t0) * 1000.0
             logger.debug(f"Speech recognition fallback ({e})")
+            self.listening_analyzer.record(
+                heard_text="",
+                confidence=0.0,
+                meaningful_speech=meaningful_speech,
+                noise_interfered=noise_interfered,
+                sentence_complete=False,
+                intent_understood=False,
+                failed_reason=str(e)[:60],
+                snr_db=snr_db,
+                recognition_ms=rec_ms,
+            )
             return None
+
+    def get_repeat_prompt(self) -> str:
+        """Polite multilingual prompt when speech was detected but unclear."""
+        lang = self.last_user_language
+        if lang == 'hi':
+            return "माफ़ कीजिए, मैं ठीक से सुन नहीं पाया। कृपया दोबारा बोलें।"
+        if lang == 'hinglish':
+            return "Sorry, main theek se sun nahi paaya. Ek baar phir se boliyega?"
+        if lang == 'pa':
+            return "Maaf karna, main changi tarah sun nahi sakeya. Ik vaar dubara dassoge?"
+        return "Sorry, I didn't catch that clearly. Could you please repeat?"
+
+    def handle_clap_shutdown_confirmation(self) -> bool:
+        """Stop speaking, ask 'Should I turn myself off?', and shut down only on clear positive confirmation."""
+        self.interrupt_speech()
+        self.set_state(SystemState.SPEAKING)
+        self.speak("Should I turn myself off?", language="en")
+
+        for attempt in range(2):
+            reply = self.listen(timeout=5.0)
+            verdict = ConfirmationClassifier.classify(reply)
+            if verdict == "positive":
+                self.shutdown_requested = True
+                self.speak("Shutting down now, sir. Goodbye.", language="en")
+                return True
+            if verdict == "negative":
+                self.speak("Alright, continuing normal operation, sir.", language="en")
+                return False
+            if attempt == 0:
+                self.speak("Sorry, I didn't catch that clearly. Should I turn myself off?", language="en")
+
+        self.speak("Keeping JARVIS online, sir.", language="en")
+        return False
 
     def listen(self, timeout: float = None) -> Optional[str]:
         """Listen for voice input using VAD + pre-roll buffer with sr.Microphone fallback."""
@@ -4173,7 +4527,7 @@ class JarvisMarkIEnhanced:
         # Detect language style for unified multilingual pipeline
         lang_mode = self.config.get('language_mode', 'auto')
         detected_style = self.language_detector.detect_style(command) if lang_mode == 'auto' else lang_mode
-        if detected_style in ('en', 'hi', 'hinglish'):
+        if detected_style in ('en', 'hi', 'hinglish', 'pa'):
             self.last_user_language = detected_style
 
         # Add to context memory
@@ -4220,7 +4574,7 @@ class JarvisMarkIEnhanced:
 
         lang_mode = self.config.get('language_mode', 'auto')
         detected_style = self.language_detector.detect_style(command) if lang_mode == 'auto' else lang_mode
-        if detected_style in ('en', 'hi', 'hinglish'):
+        if detected_style in ('en', 'hi', 'hinglish', 'pa'):
             self.last_user_language = detected_style
 
         self.context_memory.add_interaction(command)
