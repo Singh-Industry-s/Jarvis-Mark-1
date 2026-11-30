@@ -309,6 +309,13 @@ class ConfigManager:
             "music_volume": 70,
             "human_like_voice": True,
             "music_cache_dir": str(Path.home() / ".jarvis_music_cache"),
+            # Voice Intelligence & noise filtering (Advanced Upgrade)
+            "clap_shutdown_enabled": True,
+            "min_stt_confidence": 0.45,
+            "zcr_min": 0.012,
+            "zcr_max": 0.45,
+            "snr_noise_threshold_db": 6.5,
+            "barge_in_enabled": True,
         }
         
         if self.config_file.exists():
