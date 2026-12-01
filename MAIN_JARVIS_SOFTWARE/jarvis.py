@@ -1464,21 +1464,8 @@ class YouTubeMusicController:
 
     @safe_execution
     def play_spotify(self, query: str = "") -> str:
-        """Open/play Spotify track or search if Spotify is installed."""
         """Play on Spotify if installed; automatically fall back to YouTube / browser if unavailable."""
         import urllib.parse
-        if platform.system() == 'Darwin':
-            spotify_app = Path('/Applications/Spotify.app')
-            if not spotify_app.exists():
-                return "Spotify is not installed on this system, sir."
-            if query.strip():
-                uri = f"spotify:search:{urllib.parse.quote(query.strip())}"
-                subprocess.Popen(['open', uri], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                return f"Opening Spotify search for {query.strip()}, sir."
-            subprocess.Popen(['open', '-a', 'Spotify'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            subprocess.run(['osascript', '-e', 'tell application "Spotify" to play'], capture_output=True, timeout=3)
-            return "Playing Spotify, sir."
-        return self.search_and_play(query) if query else "Spotify control is supported on macOS, sir."
         clean_q = (query or "").strip()
         if platform.system() == 'Darwin' and Path('/Applications/Spotify.app').exists():
             try:
@@ -1565,8 +1552,6 @@ class YouTubeMusicController:
     
     @safe_execution
     def search_and_play(self, query: str) -> str:
-        """Search and play immediately"""
-        results = self.search_youtube(query, max_results=3)
         """Search and play with automatic YouTube -> Browser fallback (never passes empty query)."""
         clean_q = (query or "").strip()
         if not clean_q:
@@ -1575,7 +1560,6 @@ class YouTubeMusicController:
         if results:
             self.playlist = results
             return self.play_youtube(results[0]['url'])
-        return f"No results found for '{query}', sir."
         import urllib.parse
         search_url = f"https://www.youtube.com/results?search_query={urllib.parse.quote(clean_q)}"
         self._open_in_browser(search_url)
@@ -2955,8 +2939,6 @@ class WhatsAppController:
             self.data_manager.log_call(call_type, clean_contact, status)
             return msg
 
-        threading.Thread(target=_bg_call, daemon=True).start()
-        return f"Calling {contact} ({call_type} call), sir."
         # Non-macOS fallback
         self.data_manager.log_call(call_type, clean_contact, 'web_opened')
         webbrowser.open('https://web.whatsapp.com')
@@ -4045,22 +4027,15 @@ class CommandProcessor:
         return ""
 
     def _handle_whatsapp_call(self, cmd, cmd_lower):
-        if "call " in cmd_lower:
-            contact = cmd_lower.split("call ", 1)[1].strip()
         contact = self._extract_whatsapp_contact(cmd, cmd_lower)
         if contact:
             return self.jarvis.whatsapp_controller.make_call(contact, video=False)
-        return "Who would you like me to call, sir?"
-    
         return "Who would you like me to call on WhatsApp, sir?"
 
     def _handle_whatsapp_video_call(self, cmd, cmd_lower):
-        if "video call " in cmd_lower:
-            contact = cmd_lower.split("video call ", 1)[1].strip()
         contact = self._extract_whatsapp_contact(cmd, cmd_lower)
         if contact:
             return self.jarvis.whatsapp_controller.make_call(contact, video=True)
-        return "Who would you like to video call, sir?"
         return "Who would you like to video call on WhatsApp, sir?"
     
     def _handle_accept_call(self, cmd, cmd_lower):
@@ -4095,7 +4070,6 @@ class CommandProcessor:
             return self.jarvis.music_controller.search_and_play(q)
         query = None
         if "for " in cmd_lower:
-            query = cmd_lower.split("for ", 1)[1].strip()
             query = cmd.split("for ", 1)[1].strip()
         elif "youtube " in cmd_lower:
             tail = cmd.split("youtube ", 1)[1].strip()
@@ -4105,7 +4079,6 @@ class CommandProcessor:
             query = re.sub(r'[.?!]+$', '', query).strip()
         if query:
             return self.jarvis.web_automation.youtube_search(query)
-        return self.jarvis.web_automation.youtube_search("")
         return self.jarvis.web_automation.open_url("https://www.youtube.com")
     
     def _handle_chatgpt(self, cmd, cmd_lower):
@@ -4408,8 +4381,6 @@ class EnhancedCommandProcessor(CommandProcessor):
         return text
 
     def _handle_play(self, cmd, cmd_lower):
-        """Handle play command"""
-        if "music" in cmd_lower or "song" in cmd_lower:
         """Handle play command with Hinglish/English entity extraction and intelligent fallback."""
         if "spotify" in cmd_lower:
             query = self._extract_music_query(cmd)
@@ -4418,36 +4389,21 @@ class EnhancedCommandProcessor(CommandProcessor):
             return self._handle_play_music(cmd, cmd_lower)
         elif "video" in cmd_lower:
             return self._handle_play_video(cmd, cmd_lower)
-        elif "youtube" in cmd_lower:
         elif "youtube" in cmd_lower and "open youtube" not in cmd_lower:
             return self._handle_play_youtube(cmd, cmd_lower)
-        
-        # Default: search and play music
-        if "play " in cmd_lower:
-            query = cmd_lower.split("play ", 1)[1].strip()
 
         query = self._extract_music_query(cmd)
         if query:
             return self.jarvis.music_controller.search_and_play(query)
-        
         return "What would you like me to play, sir?"
-    
 
     def _handle_play_music(self, cmd, cmd_lower):
-        """Play music from YouTube"""
-        query = self._extract_after(cmd, " named ", " called ", "play music ", "play song ", " by ")
-        if not query and "play " in cmd_lower:
-            query = cmd.split("play ", 1)[1].strip()
-        if query:
-            query = re.sub(r'^(?:of|by|for)\s+', '', query.strip(), flags=re.IGNORECASE).strip()
-        if query and query.lower() not in ('music', 'song', 'songs', 'some music', 'a song'):
         """Play music from Spotify/YouTube/Browser without ever passing empty queries."""
         query = self._extract_music_query(cmd)
         if "spotify" in cmd_lower:
             return self.jarvis.music_controller.play_spotify(query)
         if query and query.lower() not in ('music', 'song', 'songs', 'some music', 'a song', 'gana', 'gaana'):
             return self.jarvis.music_controller.search_and_play(query)
-        if query and query.lower() in ('music', 'song', 'songs', 'some music', 'a song'):
         if query and query.lower() in ('music', 'song', 'songs', 'some music', 'a song', 'gana', 'gaana'):
             return self.jarvis.music_controller.get_trending_music()
         return "What song would you like me to play, sir?"

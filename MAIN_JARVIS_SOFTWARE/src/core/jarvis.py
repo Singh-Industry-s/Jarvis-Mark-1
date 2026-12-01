@@ -1229,6 +1229,7 @@ class YouTubeMusicController:
 
     @safe_execution
     def play_youtube(self, url_or_query: str, audio_only: bool = True) -> str:
+        """Play YouTube video or audio"""
         """Play YouTube video or audio with intelligent browser auto-play fallback."""
         import urllib.parse
         query_clean = (url_or_query or "").strip()
@@ -1239,6 +1240,8 @@ class YouTubeMusicController:
             title = query_clean
             artist = "YouTube"
             # If it's a query, search first
+            if not url_or_query.startswith(('http://', 'https://', 'www.')):
+                results = self.search_youtube(url_or_query, max_results=1)
             if not query_clean.startswith(('http://', 'https://', 'www.')):
                 results = self.search_youtube(query_clean, max_results=3)
                 if results:
@@ -1247,17 +1250,23 @@ class YouTubeMusicController:
                     title = results[0]['title']
                     artist = results[0]['uploader']
                 else:
+                    return f"No results found for '{url_or_query}', sir."
                     search_url = f"https://www.youtube.com/results?search_query={urllib.parse.quote(query_clean)}"
                     self._open_in_browser(search_url)
                     return f"Opened YouTube search for {query_clean} in your browser, sir."
             else:
+                title = "Unknown"
+                artist = "Unknown"
+            
                 url_or_query = query_clean
 
             # Stop any current playback
             self.stop()
+            
 
             # Log music
             self.data_manager.log_music(title, artist)
+            
 
             # If VLC isn't available, open the direct watch URL in browser so YouTube auto-plays it
             if not self.vlc_player or not YOUTUBE_DL_AVAILABLE:
@@ -1276,11 +1285,18 @@ class YouTubeMusicController:
                 'extractor_args': {'youtube': {'player_client': ['android', 'web']}},
                 'outtmpl': str(self.cache_dir / '%(title)s.%(ext)s'),
             }
+            
+            # Extract video info (if VLC isn't available or extraction fails, open directly in browser)
+            if not self.vlc_player:
+                webbrowser.open(url_or_query)
+                return f"Playing in browser: {title} by {artist}, sir."
 
             try:
                 with youtube_dl.YoutubeDL(ydl_opts) as ydl:
                     info = ydl.extract_info(url_or_query, download=False)
             except Exception:
+                webbrowser.open(url_or_query)
+                return f"Playing in browser: {title} by {artist}, sir."
                 self._open_in_browser(url_or_query)
                 self.current_media = MediaItem(title=title, artist=artist, url=url_or_query, media_type=MediaType.YOUTUBE_VIDEO)
                 self.is_playing = True
@@ -2877,14 +2893,38 @@ class WhatsAppController:
 
     @safe_execution
     def make_call(self, contact: str, video: bool = False) -> str:
+        """Make WhatsApp voice or video call without blocking voice response."""
         """Make WhatsApp voice or video call with contact validation and UI verification."""
         clean_contact = self._clean_contact_name(contact)
         if not clean_contact or clean_contact.lower() in ('someone', 'anyone', 'friend', 'my friend', 'person', 'him', 'her'):
             return "Which contact would you like me to call on WhatsApp, sir?"
 
         call_type = "video" if video else "voice"
+        self.active_call = {'contact': contact, 'type': call_type, 'status': 'calling'}
+        self.data_manager.log_call(call_type, contact, 'initiated')
         self.active_call = {'contact': clean_contact, 'type': call_type, 'status': 'initiating'}
 
+        def _bg_call():
+            try:
+                if self.os_type == "Darwin":
+                    subprocess.Popen(['open', '-a', 'WhatsApp'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    time.sleep(1.0)
+                    pyautogui.hotkey('command', 'f')
+                else:
+                    webbrowser.open('https://web.whatsapp.com')
+                    time.sleep(1.5)
+                    pyautogui.hotkey('ctrl', 'f')
+                time.sleep(0.35)
+                pyautogui.write(contact, interval=0.04)
+                time.sleep(0.7)
+                pyautogui.press('enter')
+                time.sleep(0.5)
+                if video:
+                    pyautogui.hotkey('command', 'shift', 'v') if self.os_type == "Darwin" else pyautogui.hotkey('ctrl', 'shift', 'v')
+                else:
+                    pyautogui.hotkey('command', 'shift', 'c') if self.os_type == "Darwin" else pyautogui.hotkey('ctrl', 'shift', 'c')
+            except Exception as e:
+                logger.error(f"WhatsApp call error: {e}")
         if self.os_type == "Darwin":
             status, msg = self._macos_whatsapp_call_ui(clean_contact, video=video)
             if status == 'not_installed':
