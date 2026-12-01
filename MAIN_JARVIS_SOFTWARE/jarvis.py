@@ -6,6 +6,7 @@ Created by Singh Industries - Engineered by Mr. Prabhnoor Singh
 """
 
 from concurrent.futures import ThreadPoolExecutor
+import ast
 import os
 import time
 import threading
@@ -21,7 +22,7 @@ import random
 import shutil
 import psutil
 import pyautogui
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional, Dict, List, Any, Tuple
 from dataclasses import dataclass, asdict, field
@@ -165,7 +166,9 @@ class SystemState(Enum):
     LISTENING = "listening"
     USER_SPEAKING = "user_speaking"
     PROCESSING = "processing"
+    UNDERSTANDING = "understanding"
     THINKING = "thinking"
+    EXECUTING = "executing"
     SPEAKING = "speaking"
     INTERRUPTED = "interrupted"
     ERROR = "error"
@@ -437,48 +440,101 @@ class OSManager:
 # CONTEXT MEMORY
 # ============================================================================
 class ContextMemory:
+    _SECRET_PATTERNS = (
+        re.compile(r'(?i)(api[_-]?key|token|secret|password|passwd)\s*[:=]\s*\S+'),
+        re.compile(r'\b(sk-[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{20,}|gh[pousr]_[A-Za-z0-9]{16,})\b'),
+    )
+
     def __init__(self, max_size: int = 8):
         self.memory = deque(maxlen=max_size)
         self.references = {}
         self.frequent_commands = {}
         self.app_memory = {}
+        self.active_project: Optional[str] = None
+        self.recent_projects: deque = deque(maxlen=10)
+        self.last_task_result: Optional[str] = None
+        self.user_shortcuts: Dict[str, str] = {}
         self._lock = threading.Lock()
-    
+
+    @classmethod
+    def _redact_secrets(cls, text: Optional[str]) -> Optional[str]:
+        if not text:
+            return text
+        cleaned = str(text)
+        for pat in cls._SECRET_PATTERNS:
+            cleaned = pat.sub("[REDACTED]", cleaned)
+        return cleaned
+
+    def set_active_project(self, project_path: str):
+        with self._lock:
+            self.active_project = project_path
+            if project_path in self.recent_projects:
+                self.recent_projects.remove(project_path)
+            self.recent_projects.append(project_path)
+            self.references['last_project'] = project_path
+
+    def add_shortcut(self, phrase: str, command: str):
+        with self._lock:
+            self.user_shortcuts[phrase.strip().lower()] = command.strip()
+
+    def inspect_memory(self) -> Dict[str, Any]:
+        with self._lock:
+            return {
+                "recent_interactions": len(self.memory),
+                "active_project": self.active_project,
+                "recent_projects": list(self.recent_projects),
+                "frequent_apps": sorted(
+                    ((k, v.get("count", 0)) for k, v in self.app_memory.items()),
+                    key=lambda x: x[1],
+                    reverse=True,
+                )[:5],
+                "last_target": self.references.get("last_target"),
+                "shortcuts": dict(self.user_shortcuts),
+            }
+
     def add_interaction(self, command: str, target: str = None, result: str = None):
         with self._lock:
+            safe_cmd = self._redact_secrets(command) or ""
+            safe_target = self._redact_secrets(target)
+            safe_result = self._redact_secrets(result)
             entry = {
-                'command': command,
-                'target': target,
-                'result': result,
+                'command': safe_cmd,
+                'target': safe_target,
+                'result': safe_result,
                 'timestamp': datetime.now()
             }
             self.memory.append(entry)
-            
-            if target:
-                self.references['last_target'] = target
-                self.references['it'] = target
-                self.references['that'] = target
-                self.references['this'] = target
-            
-            cmd_key = command.lower()[:50]
+            if safe_result:
+                self.last_task_result = safe_result
+
+            if safe_target:
+                self.references['last_target'] = safe_target
+                self.references['it'] = safe_target
+                self.references['that'] = safe_target
+                self.references['this'] = safe_target
+
+            cmd_key = safe_cmd.lower()[:50]
             self.frequent_commands[cmd_key] = self.frequent_commands.get(cmd_key, 0) + 1
-            
-            if 'open' in command.lower() and target:
-                self.app_memory[target.lower()] = {
+
+            if 'open' in safe_cmd.lower() and safe_target:
+                self.app_memory[safe_target.lower()] = {
                     'last_opened': datetime.now(),
-                    'count': self.app_memory.get(target.lower(), {}).get('count', 0) + 1
+                    'count': self.app_memory.get(safe_target.lower(), {}).get('count', 0) + 1
                 }
-    
+
     def resolve_reference(self, text: str) -> Optional[str]:
         text_lower = text.lower()
+        if re.search(r'\b(project|repo|folder)\b', text_lower) and self.active_project:
+            return self.active_project
         if re.search(r'\b(it|that|this|them)\b', text_lower):
             return self.references.get('last_target')
         return None
-    
+
     def clear(self):
         with self._lock:
             self.memory.clear()
             self.references.clear()
+            self.last_task_result = None
 
 # ============================================================================
 # SYSTEM AWARENESS MONITOR
@@ -1234,23 +1290,122 @@ class YouTubeMusicController:
                     self.play_youtube(next_item['url'])
                     break
     
+    def _control_external_player(self, action: str) -> Optional[str]:
+        """Control Spotify or Apple Music on macOS if running."""
+        if platform.system() != 'Darwin':
+            return None
+        action_map = {
+            'pause': 'pause',
+            'resume': 'play',
+            'play': 'play',
+            'next': 'next track',
+            'previous': 'previous track',
+        }
+        cmd_verb = action_map.get(action)
+        if not cmd_verb:
+            return None
+        for app in ('Spotify', 'Music'):
+            try:
+                chk = subprocess.run(
+                    ['osascript', '-e', f'application "{app}" is running'],
+                    capture_output=True, text=True, timeout=2
+                )
+                if chk.returncode == 0 and 'true' in chk.stdout.lower():
+                    subprocess.run(
+                        ['osascript', '-e', f'tell application "{app}" to {cmd_verb}'],
+                        capture_output=True, timeout=3
+                    )
+                    return f"{app}: {action}d, sir." if action in ('pause', 'resume') else f"{app}: {action} track, sir."
+            except Exception:
+                continue
+        return None
+
     @safe_execution
     def pause(self) -> str:
-        """Pause playback"""
+        """Pause playback (VLC, Spotify, or Apple Music)."""
         if self.vlc_player and self.is_playing:
             self.vlc_player.pause()
             self.is_playing = False
             return "Playback paused, sir."
+        ext = self._control_external_player('pause')
+        if ext:
+            self.is_playing = False
+            return ext
         return "Nothing is playing, sir."
-    
+
     @safe_execution
     def resume(self) -> str:
-        """Resume playback"""
-        if self.vlc_player and not self.is_playing:
+        """Resume playback (VLC, Spotify, or Apple Music)."""
+        if self.vlc_player and not self.is_playing and self.current_media:
             self.vlc_player.play()
             self.is_playing = True
             return "Playback resumed, sir."
+        ext = self._control_external_player('resume')
+        if ext:
+            self.is_playing = True
+            return ext
         return "Nothing to resume, sir."
+
+    @safe_execution
+    def next_track(self) -> str:
+        """Skip to next track in playlist or external media player."""
+        if self.playlist and self.current_media:
+            self._play_next()
+            return "Playing next track, sir."
+        ext = self._control_external_player('next')
+        if ext:
+            return ext
+        return "No next track available in queue, sir."
+
+    @safe_execution
+    def previous_track(self) -> str:
+        """Go to previous track in playlist or external media player."""
+        if self.playlist and self.current_media:
+            for i, item in enumerate(self.playlist):
+                if item.get('url') == self.current_media.url:
+                    prev_idx = (i - 1) % len(self.playlist)
+                    self.play_youtube(self.playlist[prev_idx]['url'])
+                    return "Playing previous track, sir."
+        ext = self._control_external_player('previous')
+        if ext:
+            return ext
+        return "No previous track available, sir."
+
+    @safe_execution
+    def play_spotify(self, query: str = "") -> str:
+        """Open/play Spotify track or search if Spotify is installed."""
+        import urllib.parse
+        if platform.system() == 'Darwin':
+            spotify_app = Path('/Applications/Spotify.app')
+            if not spotify_app.exists():
+                return "Spotify is not installed on this system, sir."
+            if query.strip():
+                uri = f"spotify:search:{urllib.parse.quote(query.strip())}"
+                subprocess.Popen(['open', uri], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return f"Opening Spotify search for {query.strip()}, sir."
+            subprocess.Popen(['open', '-a', 'Spotify'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(['osascript', '-e', 'tell application "Spotify" to play'], capture_output=True, timeout=3)
+            return "Playing Spotify, sir."
+        return self.search_and_play(query) if query else "Spotify control is supported on macOS, sir."
+
+    @safe_execution
+    def play_local_file(self, filepath: str) -> str:
+        """Play a local audio file via VLC or macOS afplay."""
+        p = Path(filepath).expanduser()
+        if not p.exists() or not p.is_file():
+            return f"Audio file not found: {filepath}"
+        if self.vlc_player:
+            media = self.vlc_instance.media_new(str(p))
+            self.vlc_player.set_media(media)
+            self.vlc_player.play()
+            self.is_playing = True
+            self.current_media = MediaItem(title=p.stem, url=str(p), media_type=MediaType.LOCAL_AUDIO)
+            return f"Playing local file: {p.name}, sir."
+        if platform.system() == 'Darwin' and shutil.which('afplay'):
+            subprocess.Popen(['afplay', str(p)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.is_playing = True
+            return f"Playing local file: {p.name}, sir."
+        return "No local media player available, sir."
     
     @safe_execution
     def stop(self) -> str:
@@ -2176,6 +2331,8 @@ class SafetyLayer:
     
     def assess_risk(self, command: str) -> CommandRiskLevel:
         cmd_lower = command.lower()
+        if any(pat in cmd_lower for pat in ('rm -rf', 'rm -fr', 'mkfs', 'dd if=', ':(){', 'sudo ', 'chmod -r 777 /')):
+            return CommandRiskLevel.CRITICAL
         for risky_cmd, risk_level in self.risky_commands.items():
             if risky_cmd in cmd_lower:
                 return risk_level
@@ -2311,10 +2468,109 @@ class ApplicationController:
                 win32gui.ShowWindow(hwnd, win32con.SW_MAXIMIZE)
                 return "Window maximized, sir."
             else:
+                if self.os_type == OSType.DARWIN:
+                    subprocess.run(
+                        ['osascript', '-e', 'tell application "System Events" to tell (first process whose frontmost is true) to set value of attribute "AXFullScreen" of window 1 to true'],
+                        capture_output=True, timeout=3
+                    )
                 return "Window maximized, sir."
         except Exception as e:
             logger.error(f"Maximize error: {e}")
             return "Could not maximize window."
+
+    def switch_application(self, app_name: str) -> str:
+        """Bring an application window to the foreground."""
+        try:
+            if self.os_type == OSType.DARWIN:
+                subprocess.run(['open', '-a', app_name], check=True, timeout=5)
+                return f"Switched to {app_name}, sir."
+            elif self.os_type == OSType.WINDOWS:
+                subprocess.run(['powershell', '-Command', f'(New-Object -ComObject WScript.Shell).AppActivate("{app_name}")'], timeout=5)
+                return f"Switched to {app_name}, sir."
+            else:
+                subprocess.run(['wmctrl', '-a', app_name], timeout=5)
+                return f"Switched to {app_name}, sir."
+        except Exception as e:
+            logger.error(f"Switch app error: {e}")
+            return f"Could not switch to {app_name}, sir."
+
+    def switch_to_previous_app(self) -> str:
+        """Switch to the previously active application."""
+        try:
+            if self.os_type == OSType.DARWIN:
+                subprocess.run(
+                    ['osascript', '-e', 'tell application "System Events" to keystroke tab using command down'],
+                    capture_output=True, timeout=3
+                )
+            else:
+                pyautogui.hotkey('alt', 'tab')
+            return "Switched to the previous application, sir."
+        except Exception as e:
+            logger.error(f"Previous app switch error: {e}")
+            return "Could not switch to previous application, sir."
+
+    def resize_window(self, width: int, height: int) -> str:
+        """Resize the frontmost application window."""
+        try:
+            if self.os_type == OSType.DARWIN:
+                script = f'tell application "System Events" to tell (first process whose frontmost is true) to set size of window 1 to {{{int(width)}, {int(height)}}}'
+                subprocess.run(['osascript', '-e', script], capture_output=True, timeout=3)
+                return f"Resized window to {width}x{height}, sir."
+            return "Window resize is supported on macOS, sir."
+        except Exception as e:
+            logger.error(f"Resize error: {e}")
+            return "Could not resize window, sir."
+
+    def move_window(self, x: int, y: int) -> str:
+        """Move the frontmost application window."""
+        try:
+            if self.os_type == OSType.DARWIN:
+                script = f'tell application "System Events" to tell (first process whose frontmost is true) to set position of window 1 to {{{int(x)}, {int(y)}}}'
+                subprocess.run(['osascript', '-e', script], capture_output=True, timeout=3)
+                return f"Moved window to ({x}, {y}), sir."
+            return "Window move is supported on macOS, sir."
+        except Exception as e:
+            logger.error(f"Move window error: {e}")
+            return "Could not move window, sir."
+
+    def type_text(self, text: str) -> str:
+        """Type text into the active input field."""
+        try:
+            pyautogui.write(text, interval=0.015)
+            return "Typed text, sir."
+        except Exception as e:
+            logger.error(f"Type text error: {e}")
+            return f"Could not type text: {e}"
+
+    def press_shortcut(self, *keys: str) -> str:
+        """Press a keyboard shortcut combination."""
+        try:
+            pyautogui.hotkey(*keys)
+            return f"Executed shortcut {'+'.join(keys)}, sir."
+        except Exception as e:
+            logger.error(f"Shortcut error: {e}")
+            return f"Could not press shortcut: {e}"
+
+    def click(self, x: Optional[int] = None, y: Optional[int] = None, double: bool = False) -> str:
+        """Click or double-click at current or specified coordinates."""
+        try:
+            if double:
+                pyautogui.doubleClick(x=x, y=y)
+                return "Double-clicked, sir."
+            pyautogui.click(x=x, y=y)
+            return "Clicked, sir."
+        except Exception as e:
+            logger.error(f"Click error: {e}")
+            return f"Could not click: {e}"
+
+    def scroll(self, clicks: int = -5) -> str:
+        """Scroll up (positive) or down (negative)."""
+        try:
+            pyautogui.scroll(int(clicks))
+            return "Scrolled, sir."
+        except Exception as e:
+            logger.error(f"Scroll error: {e}")
+            return f"Could not scroll: {e}"
 
 # ============================================================================
 # WHATSAPP CONTROLLER
@@ -2529,6 +2785,75 @@ class WebAutomation:
         webbrowser.open(url)
         return f"Searching StackOverflow for: {problem}, sir."
 
+    @safe_execution
+    def open_url(self, url: str) -> str:
+        """Open a specific website URL in the default browser."""
+        target = url.strip()
+        if not target.startswith(('http://', 'https://')):
+            target = 'https://' + target
+        webbrowser.open(target)
+        return f"Opening {target}, sir."
+
+    @safe_execution
+    def fetch_and_summarize(self, url: str, ai: Optional['AIInterface'] = None) -> str:
+        """Fetch a webpage, extract readable text, and summarize it."""
+        target = url.strip()
+        if not target.startswith(('http://', 'https://')):
+            target = 'https://' + target
+        resp = requests.get(target, timeout=10, headers={'User-Agent': 'Mozilla/5.0'})
+        resp.raise_for_status()
+        resp.encoding = resp.encoding or 'utf-8'
+        from bs4 import BeautifulSoup
+        soup = BeautifulSoup(resp.text, 'html.parser')
+        for tag in soup(['script', 'style', 'nav', 'footer', 'header', 'aside']):
+            tag.decompose()
+        title = soup.title.string.strip() if soup.title and soup.title.string else target
+        text = re.sub(r'\s+', ' ', soup.get_text(' ', strip=True))[:4500]
+        if not text:
+            return f"Could not extract readable text from {target}."
+        if ai:
+            return ai.query(
+                f"Summarize this webpage ('{title}') concisely in 3-5 clear bullet points:\n\n{text}",
+                use_cache=False,
+            )
+        return f"{title}: {text[:500]}..."
+
+    @safe_execution
+    def search_and_extract(self, query: str, max_results: int = 5) -> List[Dict[str, str]]:
+        """Search the web and extract top result titles, URLs, and snippets."""
+        import urllib.parse
+        results: List[Dict[str, str]] = []
+        try:
+            url = f"https://html.duckduckgo.com/html/?q={urllib.parse.quote(query)}"
+            resp = requests.get(url, timeout=8, headers={'User-Agent': 'Mozilla/5.0'})
+            if resp.status_code == 200:
+                from bs4 import BeautifulSoup
+                soup = BeautifulSoup(resp.text, 'html.parser')
+                for item in soup.select('.result')[:max_results]:
+                    a = item.select_one('a.result__a')
+                    snip = item.select_one('.result__snippet')
+                    if a:
+                        results.append({
+                            'title': a.get_text(strip=True),
+                            'url': a.get('href', ''),
+                            'snippet': snip.get_text(strip=True) if snip else '',
+                        })
+        except Exception as e:
+            logger.debug(f"Web search extract error: {e}")
+        return results
+
+    @safe_execution
+    def new_tab(self) -> str:
+        """Open a new browser tab."""
+        pyautogui.hotkey('command', 't') if platform.system() == 'Darwin' else pyautogui.hotkey('ctrl', 't')
+        return "Opened a new tab, sir."
+
+    @safe_execution
+    def close_tab(self) -> str:
+        """Close the current browser tab."""
+        pyautogui.hotkey('command', 'w') if platform.system() == 'Darwin' else pyautogui.hotkey('ctrl', 'w')
+        return "Closed the current tab, sir."
+
 # ============================================================================
 # VS CODE CONTROLLER
 # ============================================================================
@@ -2604,8 +2929,10 @@ class VSCodeController:
             ext = filepath.suffix.lower()
             
             if ext == '.py':
-                result = subprocess.run(['python', str(filepath)],
-                                      capture_output=True, text=True, timeout=10)
+                import sys as _sys
+                result = subprocess.run([_sys.executable, str(filepath)],
+                                      capture_output=True, text=True, timeout=15,
+                                      cwd=filepath.parent)
                 return f"Output:\n{result.stdout}\nErrors:\n{result.stderr}"
             
             elif ext == '.java':
@@ -2651,6 +2978,151 @@ Output ONLY the code, no explanations."""
         code = re.sub(r'```', '', code)
         
         return code.strip()
+
+    @safe_execution
+    def write_code_with_backup(self, filepath: Path, code: str) -> str:
+        """Backup existing non-empty file to .bak before writing new code."""
+        filepath = Path(filepath)
+        filepath.parent.mkdir(parents=True, exist_ok=True)
+        if filepath.exists() and filepath.stat().st_size > 0:
+            backup_path = filepath.with_suffix(filepath.suffix + ".bak")
+            shutil.copy2(filepath, backup_path)
+        with open(filepath, 'w', encoding='utf-8') as f:
+            f.write(code)
+        return f"Code written to {filepath.name} (backup preserved if existed), sir."
+
+    @safe_execution
+    def create_project(self, project_name: str, files: Optional[Dict[str, str]] = None, language: str = "python") -> Tuple[Path, str]:
+        """Create a complete project folder with starter files and open in VS Code."""
+        safe_name = re.sub(r'[^A-Za-z0-9_\- ]+', '', project_name).strip().replace(' ', '_') or "jarvis_project"
+        project_dir = self.output_dir / safe_name
+        project_dir.mkdir(parents=True, exist_ok=True)
+
+        default_files = files or {
+            "main.py": f'"""{project_name} entry point."""\n\n\ndef main():\n    print("Hello from {project_name}!")\n\n\nif __name__ == "__main__":\n    main()\n',
+            "requirements.txt": "",
+            "README.md": f"# {project_name}\n\nGenerated by JARVIS.\n",
+        }
+        created = []
+        for rel_path, content in default_files.items():
+            target = (project_dir / rel_path).resolve()
+            if not str(target).startswith(str(project_dir.resolve())):
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding='utf-8')
+            created.append(rel_path)
+
+        self.active_project = project_dir
+        self.open_in_vscode(project_dir)
+        return project_dir, f"Created project '{safe_name}' with {', '.join(created)} and opened it in VS Code, sir."
+
+    @safe_execution
+    def create_venv(self, project_dir: Optional[Path] = None) -> str:
+        """Create a .venv virtual environment inside the active or target project."""
+        import sys as _sys
+        target_dir = Path(project_dir or getattr(self, 'active_project', None) or self.output_dir)
+        venv_dir = target_dir / ".venv"
+        res = subprocess.run([_sys.executable, "-m", "venv", str(venv_dir)], capture_output=True, text=True, timeout=60)
+        if res.returncode == 0:
+            return f"Virtual environment created at {venv_dir}, sir."
+        return f"Failed to create virtual environment: {res.stderr.strip()}"
+
+    @safe_execution
+    def install_packages(self, packages: List[str], project_dir: Optional[Path] = None) -> str:
+        """Install Python packages into project .venv or active interpreter."""
+        import sys as _sys
+        clean_pkgs = [p.strip() for p in packages if re.match(r'^[A-Za-z0-9_.\-\[\]>=<]+$', p.strip())]
+        if not clean_pkgs:
+            return "No valid package names provided, sir."
+        target_dir = Path(project_dir or getattr(self, 'active_project', None) or self.output_dir)
+        venv_py = target_dir / ".venv" / "bin" / "python"
+        py_bin = str(venv_py) if venv_py.exists() else _sys.executable
+        res = subprocess.run([py_bin, "-m", "pip", "install", *clean_pkgs], capture_output=True, text=True, timeout=120)
+        if res.returncode == 0:
+            return f"Installed {', '.join(clean_pkgs)}, sir."
+        return f"Package installation failed: {res.stderr.strip()[:300]}"
+
+    @safe_execution
+    def run_terminal_command(self, cmd: str, cwd: Optional[Path] = None, timeout: int = 20, safety_layer: Optional['SafetyLayer'] = None) -> str:
+        """Run a terminal command safely with risk validation and timeout."""
+        if safety_layer and safety_layer.assess_risk(cmd) == CommandRiskLevel.CRITICAL:
+            return f"CONFIRM_TERMINAL: High-risk command '{cmd}' requires explicit confirmation, sir."
+        work_dir = Path(cwd or getattr(self, 'active_project', None) or self.output_dir)
+        res = subprocess.run(cmd, shell=True, cwd=str(work_dir), capture_output=True, text=True, timeout=timeout)
+        out = (res.stdout or "").strip()
+        err = (res.stderr or "").strip()
+        return f"Exit {res.returncode}\nOutput: {out[:1000]}\nErrors: {err[:600]}".strip()
+
+    @safe_execution
+    def run_tests(self, project_dir: Optional[Path] = None) -> str:
+        """Run unit tests in the active or specified project."""
+        import sys as _sys
+        target_dir = Path(project_dir or getattr(self, 'active_project', None) or Path.cwd())
+        res = subprocess.run(
+            [_sys.executable, "-m", "unittest", "discover", "-v"],
+            cwd=str(target_dir), capture_output=True, text=True, timeout=60
+        )
+        summary = (res.stdout + "\n" + res.stderr).strip()
+        return f"Test exit {res.returncode}:\n{summary[-1000:]}"
+
+    @safe_execution
+    def git_status(self, project_dir: Optional[Path] = None) -> str:
+        """Return git status for the active or specified project."""
+        target_dir = Path(project_dir or getattr(self, 'active_project', None) or Path.cwd())
+        res = subprocess.run(["git", "status", "-s"], cwd=str(target_dir), capture_output=True, text=True, timeout=10)
+        return res.stdout.strip() or "Working tree clean, sir."
+
+    @safe_execution
+    def git_diff(self, project_dir: Optional[Path] = None) -> str:
+        """Return git diff summary for the active or specified project."""
+        target_dir = Path(project_dir or getattr(self, 'active_project', None) or Path.cwd())
+        res = subprocess.run(["git", "diff", "--stat"], cwd=str(target_dir), capture_output=True, text=True, timeout=10)
+        return res.stdout.strip() or "No unstaged diff, sir."
+
+    @safe_execution
+    def search_in_project(self, query: str, project_dir: Optional[Path] = None) -> str:
+        """Search for a symbol or text across project Python/text files."""
+        target_dir = Path(project_dir or getattr(self, 'active_project', None) or self.output_dir)
+        matches = []
+        q_lower = query.lower()
+        for f in target_dir.rglob("*"):
+            if f.is_file() and f.suffix in ('.py', '.js', '.ts', '.md', '.txt', '.json') and '.venv' not in f.parts and '.git' not in f.parts:
+                try:
+                    for idx, line in enumerate(f.read_text(encoding='utf-8', errors='ignore').splitlines(), 1):
+                        if q_lower in line.lower():
+                            matches.append(f"{f.name}:{idx}: {line.strip()[:80]}")
+                            if len(matches) >= 15:
+                                return "\n".join(matches)
+                except Exception:
+                    continue
+        return "\n".join(matches) if matches else f"No matches found for '{query}', sir."
+
+    @safe_execution
+    def fix_and_run(self, filepath: Path, ai: 'AIInterface') -> str:
+        """Run a Python file; if it errors, ask AI to fix, backup original, rewrite, and re-run."""
+        import sys as _sys
+        filepath = Path(filepath)
+        if not filepath.exists():
+            return f"File not found: {filepath}"
+        first = subprocess.run([_sys.executable, str(filepath)], capture_output=True, text=True, timeout=15, cwd=filepath.parent)
+        if first.returncode == 0 and not first.stderr.strip():
+            return f"Program ran cleanly on first try. Output:\n{first.stdout.strip()}"
+        code = filepath.read_text(encoding='utf-8', errors='replace')
+        fix_prompt = (
+            f"Fix the bug in this Python file `{filepath.name}`.\n"
+            f"Error output:\n{first.stderr}\n\nCurrent code:\n{code}\n\n"
+            "Output ONLY the complete corrected Python code."
+        )
+        fixed = ai.query(fix_prompt, use_cache=False)
+        fixed = re.sub(r'```\w*\n', '', fixed)
+        fixed = re.sub(r'```', '', fixed).strip()
+        if not fixed:
+            return f"Program failed with:\n{first.stderr.strip()}"
+        self.write_code_with_backup(filepath, fixed)
+        second = subprocess.run([_sys.executable, str(filepath)], capture_output=True, text=True, timeout=15, cwd=filepath.parent)
+        if second.returncode == 0:
+            return f"Fixed {filepath.name} (backup saved) and verified execution. Output:\n{second.stdout.strip()}"
+        return f"Attempted fix on {filepath.name}, but execution still returned errors:\n{second.stderr.strip()}"
 
 # ============================================================================
 # FILE MANAGER
@@ -2803,16 +3275,75 @@ class SystemController:
     @safe_execution
     def mute_volume(self) -> str:
         """Mute system volume"""
-        pyautogui.press('volumemute')
+        if self.os_type == OSType.DARWIN:
+            subprocess.run(['osascript', '-e', 'set volume output muted true'], capture_output=True, timeout=3)
+        else:
+            pyautogui.press('volumemute')
         return "Volume muted, sir."
-    
+
     @safe_execution
-    def take_screenshot(self) -> str:
-        """Take screenshot"""
-        filename = f"screenshot_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png"
+    def unmute_volume(self) -> str:
+        """Unmute system volume"""
+        if self.os_type == OSType.DARWIN:
+            subprocess.run(['osascript', '-e', 'set volume output muted false'], capture_output=True, timeout=3)
+        else:
+            pyautogui.press('volumemute')
+        return "Volume unmuted, sir."
+
+    @safe_execution
+    def set_system_volume(self, percent: int) -> str:
+        """Set system output volume (0-100)."""
+        level = max(0, min(100, int(percent)))
+        if self.os_type == OSType.DARWIN:
+            subprocess.run(['osascript', '-e', f'set volume output volume {level}'], capture_output=True, timeout=3)
+            return f"System volume set to {level}%, sir."
+        return f"System volume target: {level}%, sir."
+
+    @safe_execution
+    def take_screenshot(self, save_to_desktop: bool = True) -> str:
+        """Take screenshot and save to Desktop (with native macOS screencapture fallback)."""
+        desktop = Path.home() / "Desktop"
+        target_dir = desktop if (save_to_desktop and desktop.exists()) else Path.cwd()
+        filepath = target_dir / f"JARVIS_Screenshot_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png"
+        if self.os_type == OSType.DARWIN and shutil.which('screencapture'):
+            res = subprocess.run(['screencapture', '-x', str(filepath)], capture_output=True, timeout=5)
+            if res.returncode == 0 and filepath.exists():
+                return f"Screenshot saved to {filepath}, sir."
         screenshot = pyautogui.screenshot()
-        screenshot.save(filename)
-        return f"Screenshot saved: {filename}, sir."
+        screenshot.save(str(filepath))
+        return f"Screenshot saved to {filepath}, sir."
+
+    @safe_execution
+    def get_clipboard(self) -> str:
+        """Read current clipboard text."""
+        if self.os_type == OSType.DARWIN and shutil.which('pbpaste'):
+            res = subprocess.run(['pbpaste'], capture_output=True, text=True, timeout=3)
+            return res.stdout
+        import pyperclip as _pc
+        return _pc.paste()
+
+    @safe_execution
+    def set_clipboard(self, text: str) -> str:
+        """Copy text to system clipboard."""
+        if self.os_type == OSType.DARWIN and shutil.which('pbcopy'):
+            subprocess.run(['pbcopy'], input=text, text=True, timeout=3)
+            return "Copied to clipboard, sir."
+        import pyperclip as _pc
+        _pc.copy(text)
+        return "Copied to clipboard, sir."
+
+    @safe_execution
+    def list_top_processes(self, limit: int = 8) -> str:
+        """List top CPU-consuming processes."""
+        procs = []
+        for p in psutil.process_iter(['pid', 'name', 'cpu_percent']):
+            try:
+                procs.append(p.info)
+            except Exception:
+                continue
+        procs.sort(key=lambda x: x.get('cpu_percent') or 0.0, reverse=True)
+        lines = [f"{p.get('name')} (PID {p.get('pid')}): {p.get('cpu_percent', 0):.1f}% CPU" for p in procs[:limit]]
+        return "Top processes:\n" + "\n".join(lines)
     
     @safe_execution
     def lock_system(self) -> str:
@@ -3474,9 +4005,26 @@ class EnhancedCommandProcessor(CommandProcessor):
             'what\'s playing': self._handle_now_playing,
             'current song': self._handle_now_playing,
             'next song': self._handle_next_song,
+            'skip song': self._handle_next_song,
+            'previous song': self._handle_previous_song,
+            'previous track': self._handle_previous_song,
             'search music': self._handle_search_music,
             'trending music': self._handle_trending_music,
             'music history': self._handle_music_history,
+            'unmute': self._handle_unmute,
+            'switch to': self._handle_switch_app,
+            'previous app': self._handle_previous_app,
+            'previous application': self._handle_previous_app,
+            'switch back': self._handle_previous_app,
+            'cancel task': self._handle_cancel_tasks,
+            'cancel that': self._handle_cancel_tasks,
+            'calculate': self._handle_calculate,
+            'convert': self._handle_convert,
+            'set timer': self._handle_timer,
+            'take note': self._handle_take_note,
+            'show notes': self._handle_show_notes,
+            'remind me': self._handle_remind_me,
+            'show reminders': self._handle_show_reminders,
             
             # Enhanced voice controls
             'human voice': self._handle_human_voice,
@@ -3566,7 +4114,65 @@ class EnhancedCommandProcessor(CommandProcessor):
     
     def _handle_next_song(self, cmd, cmd_lower):
         """Play next song"""
-        return "Playlist feature coming soon, sir. For now, please specify a song to play."
+        return self.jarvis.music_controller.next_track()
+
+    def _handle_previous_song(self, cmd, cmd_lower):
+        """Play previous song"""
+        return self.jarvis.music_controller.previous_track()
+
+    def _handle_unmute(self, cmd, cmd_lower):
+        return self.jarvis.system_controller.unmute_volume()
+
+    def _handle_switch_app(self, cmd, cmd_lower):
+        app = self._extract_after(cmd, "switch to ")
+        if not app:
+            return "Which application should I switch to, sir?"
+        return self.jarvis.app_controller.switch_application(app)
+
+    def _handle_previous_app(self, cmd, cmd_lower):
+        return self.jarvis.app_controller.switch_to_previous_app()
+
+    def _handle_cancel_tasks(self, cmd, cmd_lower):
+        cancelled = self.jarvis.cancel_active_tasks()
+        return f"Cancelled {cancelled} active task(s), sir." if cancelled else "No background tasks were running, sir."
+
+    def _handle_calculate(self, cmd, cmd_lower):
+        expr = self._extract_after(cmd, "calculate ")
+        if not expr:
+            return "What expression would you like me to calculate, sir?"
+        return self.jarvis.productivity.calculate(expr)
+
+    def _handle_convert(self, cmd, cmd_lower):
+        m = re.search(r'convert\s+([0-9.]+)\s+([a-zA-Z]+)\s+(?:to|into)\s+([a-zA-Z]+)', cmd_lower)
+        if m:
+            return self.jarvis.productivity.convert_units(float(m.group(1)), m.group(2), m.group(3))
+        return "Please say e.g. convert 10 km to miles, sir."
+
+    def _handle_timer(self, cmd, cmd_lower):
+        m = re.search(r'(\d+)\s*(second|seconds|sec|minute|minutes|min)', cmd_lower)
+        if m:
+            qty = float(m.group(1))
+            secs = qty * 60 if m.group(2).startswith('min') else qty
+            return self.jarvis.productivity.set_timer(secs, label="Voice Timer", on_complete=lambda lbl: self.jarvis.speak(f"{lbl} finished, sir."))
+        return "For how many seconds or minutes should I set the timer, sir?"
+
+    def _handle_take_note(self, cmd, cmd_lower):
+        content = self._extract_after(cmd, "take note ", "note ")
+        if not content:
+            return "What would you like me to note down, sir?"
+        return self.jarvis.productivity.add_note(content)
+
+    def _handle_show_notes(self, cmd, cmd_lower):
+        return self.jarvis.productivity.list_notes()
+
+    def _handle_remind_me(self, cmd, cmd_lower):
+        title = self._extract_after(cmd, "remind me to ", "remind me ")
+        if not title:
+            return "What should I remind you about, sir?"
+        return self.jarvis.productivity.add_reminder(title)
+
+    def _handle_show_reminders(self, cmd, cmd_lower):
+        return self.jarvis.productivity.list_reminders()
     
     def _handle_search_music(self, cmd, cmd_lower):
         """Search for music"""
@@ -4067,9 +4673,12 @@ class ConfirmationClassifier:
         """Return 'positive', 'negative', or 'unclear'."""
         if not text or not text.strip():
             return "unclear"
+
+
         tl = re.sub(r"[^\w\s']", " ", text.lower()).strip()
         if not tl:
             return "unclear"
+
 
         # Check negative phrases first so "no, don't turn off" never triggers shutdown
         for phrase in cls.NEGATIVE_PHRASES:
@@ -4081,6 +4690,469 @@ class ConfirmationClassifier:
                 return "positive"
 
         return "unclear"
+
+
+class ProductivitySuite:
+    """Safe calculator, unit converter, timers, notes, reminders, and document summarizer."""
+
+    _SAFE_OPS = {
+        ast.Add: lambda a, b: a + b,
+        ast.Sub: lambda a, b: a - b,
+        ast.Mult: lambda a, b: a * b,
+        ast.Div: lambda a, b: a / b,
+        ast.FloorDiv: lambda a, b: a // b,
+        ast.Mod: lambda a, b: a % b,
+        ast.Pow: lambda a, b: a ** b,
+    }
+    _SAFE_FUNCS = {
+        "sqrt": math.sqrt,
+        "sin": math.sin,
+        "cos": math.cos,
+        "tan": math.tan,
+        "log": math.log10,
+        "ln": math.log,
+        "abs": abs,
+        "round": round,
+    }
+    _UNIT_FACTORS = {
+        ("km", "m"): 1000.0, ("m", "km"): 0.001,
+        ("m", "cm"): 100.0, ("cm", "m"): 0.01,
+        ("km", "miles"): 0.621371, ("miles", "km"): 1.60934,
+        ("kg", "g"): 1000.0, ("g", "kg"): 0.001,
+        ("kg", "lbs"): 2.20462, ("lbs", "kg"): 0.453592,
+        ("gb", "mb"): 1024.0, ("mb", "gb"): 1.0 / 1024.0,
+        ("mb", "kb"): 1024.0, ("kb", "mb"): 1.0 / 1024.0,
+        ("hours", "minutes"): 60.0, ("minutes", "hours"): 1.0 / 60.0,
+        ("minutes", "seconds"): 60.0, ("seconds", "minutes"): 1.0 / 60.0,
+    }
+
+    def __init__(self, data_manager: DataManager, ai: Optional['AIInterface'] = None):
+        self.data_manager = data_manager
+        self.ai = ai
+        self._timers: Dict[str, threading.Timer] = {}
+        self._lock = threading.Lock()
+
+    def calculate(self, expression: str) -> str:
+        """Safely evaluate an arithmetic/math expression via AST (no eval)."""
+        expr = re.sub(r'\bx\b', '*', expression.strip().lower())
+        expr = expr.replace('^', '**')
+        try:
+            tree = ast.parse(expr, mode='eval')
+            val = self._eval_ast(tree.body)
+            if isinstance(val, float) and val.is_integer():
+                val = int(val)
+            return f"The result is {val}, sir."
+        except Exception as e:
+            return f"Could not calculate '{expression}': {e}"
+
+    def _eval_ast(self, node: ast.AST):
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+            return node.value
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+            v = self._eval_ast(node.operand)
+            return v if isinstance(node.op, ast.UAdd) else -v
+        if isinstance(node, ast.BinOp) and type(node.op) in self._SAFE_OPS:
+            return self._SAFE_OPS[type(node.op)](self._eval_ast(node.left), self._eval_ast(node.right))
+        if isinstance(node, ast.Name) and node.id in ("pi", "e"):
+            return math.pi if node.id == "pi" else math.e
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in self._SAFE_FUNCS:
+            args = [self._eval_ast(a) for a in node.args]
+            return self._SAFE_FUNCS[node.func.id](*args)
+        raise ValueError("Unsupported expression")
+
+    def convert_units(self, value: float, from_unit: str, to_unit: str) -> str:
+        u1 = from_unit.strip().lower()
+        u2 = to_unit.strip().lower()
+        aliases = {"mile": "miles", "hour": "hours", "hr": "hours", "min": "minutes", "minute": "minutes", "sec": "seconds", "second": "seconds", "lb": "lbs", "celsius": "c", "fahrenheit": "f", "kelvin": "k"}
+        u1 = aliases.get(u1, u1)
+        u2 = aliases.get(u2, u2)
+        if u1 == u2:
+            return f"{value} {u1} equals {value} {u2}, sir."
+        if (u1, u2) in self._UNIT_FACTORS:
+            res = round(float(value) * self._UNIT_FACTORS[(u1, u2)], 4)
+            return f"{value} {u1} is {res} {u2}, sir."
+        if u1 in ('c', 'f', 'k') and u2 in ('c', 'f', 'k'):
+            c = float(value) if u1 == 'c' else ((float(value) - 32) * 5 / 9 if u1 == 'f' else float(value) - 273.15)
+            out = c if u2 == 'c' else (c * 9 / 5 + 32 if u2 == 'f' else c + 273.15)
+            return f"{value}°{u1.upper()} is {round(out, 2)}°{u2.upper()}, sir."
+        return f"Unsupported unit conversion from {from_unit} to {to_unit}, sir."
+
+    def set_timer(self, seconds: float, label: str = "Timer", on_complete=None) -> str:
+        secs = max(1.0, float(seconds))
+        timer_id = f"{label}_{int(time.time())}"
+
+        def _fire():
+            with self._lock:
+                self._timers.pop(timer_id, None)
+            if callable(on_complete):
+                try:
+                    on_complete(label)
+                except Exception as e:
+                    logger.debug(f"Timer callback error: {e}")
+
+        t = threading.Timer(secs, _fire)
+        t.daemon = True
+        with self._lock:
+            self._timers[timer_id] = t
+        t.start()
+        return f"Timer '{label}' set for {int(secs)} seconds, sir."
+
+    def cancel_timers(self) -> int:
+        with self._lock:
+            count = len(self._timers)
+            for t in self._timers.values():
+                t.cancel()
+            self._timers.clear()
+        return count
+
+    def add_note(self, content: str, title: str = "Quick Note") -> str:
+        note = Note(text=content, timestamp=datetime.now().isoformat(), tags=[title])
+        self.data_manager.add_note(note)
+        return f"Saved note: {content[:80]}, sir."
+
+    def list_notes(self) -> str:
+        notes = self.data_manager.get_notes()
+        if not notes:
+            return "You have no saved notes, sir."
+        lines = [f"- {getattr(n, 'text', str(n))}" for n in notes[-5:]]
+        return "Recent notes:\n" + "\n".join(lines)
+
+    def add_reminder(self, title: str, minutes_from_now: float = 15.0) -> str:
+        now = datetime.now()
+        due = now + timedelta(minutes=float(minutes_from_now))
+        rem = Reminder(text=title, time=due.strftime('%H:%M'), created=now.isoformat())
+        self.data_manager.add_reminder(rem)
+        return f"Reminder set for '{title}' at {due.strftime('%H:%M')}, sir."
+
+    def list_reminders(self) -> str:
+        rems = self.data_manager.get_reminders()
+        if not rems:
+            return "You have no active reminders, sir."
+        lines = [f"- {getattr(r, 'text', str(r))} ({getattr(r, 'time', '')})" for r in rems[-5:]]
+        return "Reminders:\n" + "\n".join(lines)
+
+    def summarize_document(self, filepath: str) -> str:
+        p = Path(filepath).expanduser()
+        if not p.exists() or not p.is_file():
+            return f"Document not found: {filepath}"
+        text = ""
+        if p.suffix.lower() == ".pdf":
+            try:
+                import pypdf
+                reader = pypdf.PdfReader(str(p))
+                text = "\n".join(page.extract_text() or "" for page in reader.pages[:8])
+            except Exception:
+                return "PDF reading requires `pypdf` to be installed, sir."
+        else:
+            text = p.read_text(encoding='utf-8', errors='replace')
+        text = text.strip()[:5000]
+        if not text:
+            return f"The file {p.name} appears to be empty, sir."
+        if self.ai:
+            return self.ai.query(f"Summarize '{p.name}' concisely in 3-5 bullet points:\n\n{text}", use_cache=False)
+        return f"{p.name}: {text[:400]}..."
+
+
+class BackgroundTaskQueue:
+    """Thread-safe priority task queue with resource locking, retries, and cancellation."""
+
+    def __init__(self, max_workers: int = 3):
+        self._executor = ThreadPoolExecutor(max_workers=max_workers)
+        self._lock = threading.Lock()
+        self._resource_locks: Dict[str, threading.Lock] = {}
+        self.tasks: Dict[str, Dict[str, Any]] = {}
+        self._cancel_events: Dict[str, threading.Event] = {}
+
+    def _get_resource_lock(self, resource: Optional[str]) -> Optional[threading.Lock]:
+        if not resource:
+            return None
+        with self._lock:
+            if resource not in self._resource_locks:
+                self._resource_locks[resource] = threading.Lock()
+            return self._resource_locks[resource]
+
+    def submit(
+        self,
+        name: str,
+        fn,
+        *args,
+        resource: Optional[str] = None,
+        retries: int = 1,
+        on_done=None,
+        **kwargs,
+    ) -> str:
+        task_id = f"task_{int(time.time() * 1000)}_{len(self.tasks) + 1}"
+        cancel_ev = threading.Event()
+        with self._lock:
+            self.tasks[task_id] = {
+                "id": task_id,
+                "name": name,
+                "status": "queued",
+                "result": None,
+                "error": None,
+            }
+            self._cancel_events[task_id] = cancel_ev
+
+        def _runner():
+            if cancel_ev.is_set():
+                with self._lock:
+                    self.tasks[task_id]["status"] = "cancelled"
+                return None
+            with self._lock:
+                self.tasks[task_id]["status"] = "running"
+            res_lock = self._get_resource_lock(resource)
+            attempt = 0
+            last_err = None
+            while attempt <= retries:
+                if cancel_ev.is_set():
+                    with self._lock:
+                        self.tasks[task_id]["status"] = "cancelled"
+                    return None
+                try:
+                    if res_lock:
+                        with res_lock:
+                            result = fn(*args, **kwargs)
+                    else:
+                        result = fn(*args, **kwargs)
+                    with self._lock:
+                        self.tasks[task_id]["status"] = "completed"
+                        self.tasks[task_id]["result"] = result
+                    if callable(on_done):
+                        try:
+                            on_done(task_id, result, None)
+                        except Exception:
+                            pass
+                    return result
+                except Exception as exc:
+                    last_err = str(exc)
+                    attempt += 1
+                    if attempt <= retries:
+                        time.sleep(0.25)
+            with self._lock:
+                self.tasks[task_id]["status"] = "failed"
+                self.tasks[task_id]["error"] = last_err
+            if callable(on_done):
+                try:
+                    on_done(task_id, None, last_err)
+                except Exception:
+                    pass
+            return None
+
+        self._executor.submit(_runner)
+        return task_id
+
+    def cancel_task(self, task_id: str) -> bool:
+        with self._lock:
+            ev = self._cancel_events.get(task_id)
+            if ev:
+                ev.set()
+                if self.tasks[task_id]["status"] in ("queued", "running"):
+                    self.tasks[task_id]["status"] = "cancelled"
+                return True
+        return False
+
+    def cancel_all(self) -> int:
+        count = 0
+        with self._lock:
+            for tid, ev in self._cancel_events.items():
+                if self.tasks[tid]["status"] in ("queued", "running"):
+                    ev.set()
+                    self.tasks[tid]["status"] = "cancelled"
+                    count += 1
+        return count
+
+    def get_status_summary(self) -> Dict[str, Any]:
+        with self._lock:
+            active = [t for t in self.tasks.values() if t["status"] in ("queued", "running")]
+            return {
+                "total": len(self.tasks),
+                "active_count": len(active),
+                "active": active,
+            }
+
+
+class AutonomousTaskBrain:
+    """Central AI tool-planning & verified multi-step execution brain."""
+
+    _ACTION_VERBS = re.compile(
+        r'\b(open|close|switch|minimize|maximize|resize|move|click|type|press|scroll|'
+        r'screenshot|capture|copy|paste|clipboard|play|pause|resume|skip|next|previous|stop|'
+        r'volume|mute|unmute|create|make|write|generate|edit|fix|run|execute|test|install|'
+        r'venv|git|search|browse|summarize|calculate|convert|timer|remind|note|lock|kholo|'
+        r'chalao|band|banao|likho|chala)\b',
+        re.IGNORECASE,
+    )
+    _COMPOUND_MARKERS = re.compile(r'\b(and|then|after that|also|aur|phir|fir)\b', re.IGNORECASE)
+
+    def __init__(self, jarvis_instance: 'JarvisMarkIEnhanced'):
+        self.jarvis = jarvis_instance
+        self.tools = self._build_tool_registry()
+
+    def _build_tool_registry(self) -> Dict[str, Any]:
+        j = self.jarvis
+        return {
+            "open_app": lambda app="": j.app_controller.open_application(app),
+            "close_app": lambda app="": j.app_controller.close_application(app),
+            "switch_app": lambda app="": j.app_controller.switch_application(app),
+            "previous_app": lambda: j.app_controller.switch_to_previous_app(),
+            "minimize_window": lambda: j.app_controller.minimize_window(),
+            "maximize_window": lambda: j.app_controller.maximize_window(),
+            "take_screenshot": lambda: j.system_controller.take_screenshot(save_to_desktop=True),
+            "volume_up": lambda steps=5: j.system_controller.volume_up(int(steps)),
+            "volume_down": lambda steps=5: j.system_controller.volume_down(int(steps)),
+            "set_volume": lambda level=50: j.system_controller.set_system_volume(int(level)),
+            "mute": lambda: j.system_controller.mute_volume(),
+            "unmute": lambda: j.system_controller.unmute_volume(),
+            "play_music": lambda query="": j.music_controller.search_and_play(query) if query else j.music_controller.get_trending_music(),
+            "play_spotify": lambda query="": j.music_controller.play_spotify(query),
+            "pause_music": lambda: j.music_controller.pause(),
+            "resume_music": lambda: j.music_controller.resume(),
+            "next_song": lambda: j.music_controller.next_track(),
+            "previous_song": lambda: j.music_controller.previous_track(),
+            "stop_music": lambda: j.music_controller.stop(),
+            "create_project": lambda name="jarvis_project", language="python": self._tool_create_project(name, language),
+            "create_file": lambda filename="main.py", content="": self._tool_create_file(filename, content),
+            "write_code": lambda filename="main.py", task="", code="": self._tool_write_code(filename, task, code),
+            "run_program": lambda filename="main.py": self._tool_run_program(filename),
+            "fix_and_run": lambda filename="main.py": self._tool_fix_and_run(filename),
+            "install_packages": lambda packages=None: j.vscode_controller.install_packages(packages or []),
+            "create_venv": lambda: j.vscode_controller.create_venv(),
+            "run_tests": lambda: j.vscode_controller.run_tests(),
+            "git_status": lambda: j.vscode_controller.git_status(),
+            "search_project": lambda query="": j.vscode_controller.search_in_project(query),
+            "web_search": lambda query="": j.web_automation.google_search(query),
+            "open_url": lambda url="": j.web_automation.open_url(url),
+            "summarize_url": lambda url="": j.web_automation.fetch_and_summarize(url, j.ai),
+            "youtube_search": lambda query="": j.web_automation.youtube_search(query),
+            "create_folder": lambda path="": j.file_manager.create_folder(path),
+            "search_files": lambda pattern="", directory=".": j.file_manager.search_files(directory, pattern),
+            "calculate": lambda expression="": j.productivity.calculate(expression),
+            "convert_units": lambda value=1, from_unit="km", to_unit="m": j.productivity.convert_units(float(value), from_unit, to_unit),
+            "set_timer": lambda seconds=60, label="Timer": j.productivity.set_timer(float(seconds), label),
+            "add_note": lambda content="", title="Quick Note": j.productivity.add_note(content, title),
+            "list_notes": lambda: j.productivity.list_notes(),
+            "add_reminder": lambda title="", minutes=15: j.productivity.add_reminder(title, float(minutes)),
+            "list_reminders": lambda: j.productivity.list_reminders(),
+            "set_clipboard": lambda text="": j.system_controller.set_clipboard(text),
+            "get_clipboard": lambda: j.system_controller.get_clipboard(),
+            "system_info": lambda: j.system_controller.get_system_info(),
+        }
+
+    def _resolve_project_file(self, filename: str) -> Path:
+        base = getattr(self.jarvis.vscode_controller, 'active_project', None) or self.jarvis.vscode_controller.output_dir
+        p = Path(filename)
+        return p if p.is_absolute() else (Path(base) / p)
+
+    def _tool_create_project(self, name: str, language: str = "python") -> str:
+        proj_dir, msg = self.jarvis.vscode_controller.create_project(name, language=language)
+        self.jarvis.context_memory.set_active_project(str(proj_dir))
+        return msg
+
+    def _tool_create_file(self, filename: str, content: str = "") -> str:
+        target = self._resolve_project_file(filename)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if content:
+            return self.jarvis.vscode_controller.write_code_with_backup(target, content)
+        target.touch()
+        self.jarvis.vscode_controller.open_in_vscode(target)
+        return f"Created {target.name}, sir."
+
+    def _tool_write_code(self, filename: str, task: str = "", code: str = "") -> str:
+        target = self._resolve_project_file(filename)
+        if not code and task:
+            ext = target.suffix.lstrip('.') or 'python'
+            lang = {'py': 'python', 'js': 'javascript'}.get(ext, ext)
+            code = self.jarvis.vscode_controller.generate_code(self.jarvis.ai, task, language=lang)
+        msg = self.jarvis.vscode_controller.write_code_with_backup(target, code)
+        self.jarvis.vscode_controller.open_in_vscode(target)
+        return msg
+
+    def _tool_run_program(self, filename: str) -> str:
+        target = self._resolve_project_file(filename)
+        return self.jarvis.vscode_controller.run_program(target)
+
+    def _tool_fix_and_run(self, filename: str) -> str:
+        target = self._resolve_project_file(filename)
+        return self.jarvis.vscode_controller.fix_and_run(target, self.jarvis.ai)
+
+    def is_actionable_intent(self, utterance: str) -> bool:
+        """Return True when the utterance likely requires computer/tool execution."""
+        if not utterance or len(utterance.strip()) < 4:
+            return False
+        verbs = self._ACTION_VERBS.findall(utterance)
+        if not verbs:
+            return False
+        # Pure knowledge questions ("what is...", "how does...") stay on fast chat stream
+        ul = utterance.strip().lower()
+        if re.match(r'^(what|why|who|when|where|explain|define|tell me about|kya hai|batao)\b', ul) and not self._COMPOUND_MARKERS.search(ul):
+            return False
+        return True
+
+    def parse_plan(self, utterance: str) -> List[Dict[str, Any]]:
+        """Ask AIInterface to decompose a natural request into verified tool calls."""
+        tool_names = ", ".join(sorted(self.tools.keys()))
+        active_proj = self.jarvis.context_memory.active_project or "none"
+        planner_prompt = (
+            "You are JARVIS's action planner. Convert the user's request into a JSON object with key `plan` "
+            "(a list of steps, each `{\"tool\": \"<name>\", \"args\": {...}}`). "
+            f"Available tools: {tool_names}. Active project: {active_proj}. "
+            "If no computer action is needed (pure conversation/question), return {\"plan\": []}. "
+            "Output ONLY valid JSON, no markdown.\n"
+            f"User request: {utterance}"
+        )
+        raw = self.jarvis.ai.query(planner_prompt, use_cache=False, language_hint="en")
+        if not raw:
+            return []
+        cleaned = re.sub(r'^```(?:json)?\s*|\s*```$', '', raw.strip(), flags=re.IGNORECASE)
+        m = re.search(r'\{.*\}', cleaned, re.DOTALL)
+        if not m:
+            return []
+        try:
+            data = json.loads(m.group(0))
+            plan = data.get("plan", [])
+            return plan if isinstance(plan, list) else []
+        except Exception:
+            return []
+
+    def plan_and_execute(
+        self,
+        utterance: str,
+        cancel_event: Optional[threading.Event] = None,
+        plan_override: Optional[List[Dict[str, Any]]] = None,
+    ) -> Optional[str]:
+        """Plan and execute multi-step actions, verifying each step and returning real results."""
+        plan = plan_override if plan_override is not None else self.parse_plan(utterance)
+        if not plan:
+            return None
+
+        results: List[str] = []
+        for idx, step in enumerate(plan[:8], 1):
+            if cancel_event and cancel_event.is_set():
+                results.append("Remaining steps cancelled, sir.")
+                break
+            tool_name = str(step.get("tool", "")).strip()
+            args = step.get("args") or {}
+            fn = self.tools.get(tool_name)
+            if not fn:
+                results.append(f"Step {idx}: unknown tool '{tool_name}'.")
+                continue
+            try:
+                out = fn(**args) if isinstance(args, dict) else fn()
+                results.append(str(out))
+            except TypeError:
+                try:
+                    out = fn()
+                    results.append(str(out))
+                except Exception as exc:
+                    results.append(f"Step {idx} ({tool_name}) failed: {exc}")
+            except Exception as exc:
+                results.append(f"Step {idx} ({tool_name}) failed: {exc}")
+
+        if not results:
+            return None
+        joined = " ".join(r.strip() for r in results if r and r.strip())
+        self.jarvis.context_memory.add_interaction(utterance, target=plan[-1].get("tool"), result=joined[:200])
+        return joined
 
 
 # ============================================================================
@@ -4158,6 +5230,11 @@ class JarvisMarkIEnhanced:
         
         # Initialize MUSIC CONTROLLER
         self.music_controller = YouTubeMusicController(self.config, self.data_manager)
+        
+        # Initialize Productivity, Background Task Queue & Autonomous Brain
+        self.productivity = ProductivitySuite(self.data_manager, self.ai)
+        self.task_queue = BackgroundTaskQueue(max_workers=3)
+        self.task_brain = AutonomousTaskBrain(self)
         
         # Initialize ENHANCED command processor
         self.command_processor = EnhancedCommandProcessor(self)
@@ -4322,6 +5399,16 @@ class JarvisMarkIEnhanced:
         self._cancel_event.set()
         self.enhanced_speech_manager.interrupt()
         self.set_state(SystemState.INTERRUPTED)
+
+    def cancel_active_tasks(self) -> int:
+        """Cancel running background tasks and active timers independently of TTS."""
+        self._cancel_event.set()
+        cancelled = self.task_queue.cancel_all() if hasattr(self, 'task_queue') else 0
+        if hasattr(self, 'productivity'):
+            cancelled += self.productivity.cancel_timers()
+        self.enhanced_speech_manager.interrupt()
+        self.set_state(SystemState.IDLE)
+        return cancelled
 
     def _recognize_audio(self, audio) -> Optional[str]:
         """Recognize speech across English, Hindi, Hinglish, and Punjabi with confidence & diagnostic tracking."""
@@ -4554,6 +5641,13 @@ class JarvisMarkIEnhanced:
                 else "Alright, catch you later! Just call me whenever you need me."
             )
         elif result is None:
+            # Check autonomous multi-step tool planner for natural actionable instructions
+            if hasattr(self, 'task_brain') and self.task_brain.is_actionable_intent(command):
+                self.set_state(SystemState.EXECUTING)
+                planned_res = self.task_brain.plan_and_execute(command, cancel_event=self._cancel_event)
+                if planned_res is not None:
+                    self.set_state(SystemState.IDLE)
+                    return planned_res
             # Conversational AI turn
             self.set_state(SystemState.THINKING)
             self.stats['ai_queries'] += 1
@@ -4597,6 +5691,12 @@ class JarvisMarkIEnhanced:
                 if self.last_user_language in ('hi', 'hinglish')
                 else "Alright, catch you later! Just call me whenever you need me."
             )
+
+        if result is None and hasattr(self, 'task_brain') and self.task_brain.is_actionable_intent(command):
+            self.set_state(SystemState.EXECUTING)
+            planned_res = self.task_brain.plan_and_execute(command, cancel_event=self._cancel_event)
+            if planned_res is not None:
+                result = planned_res
 
         if result is not None:
             if not result:

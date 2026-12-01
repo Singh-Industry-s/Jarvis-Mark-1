@@ -624,6 +624,97 @@ class TestStreamingPipeline(unittest.TestCase):
         self.assertEqual(out, "".join(chunks_text).strip())
         self.assertNotIn("à¤", out)
 
+    def test_autonomous_task_brain_multi_step_and_cancellation(self):
+        import threading
+
+        brain = self.dj.task_brain
+        self.assertTrue(brain.is_actionable_intent("Pause the music and open VS Code"))
+        self.assertFalse(brain.is_actionable_intent("what is enterprise resource planning"))
+
+        self.dj.music_controller.pause = MagicMock(return_value="Playback paused, sir.")
+        self.dj.app_controller.open_application = MagicMock(return_value="Opening Visual Studio Code, sir.")
+        self.dj.ai.query = MagicMock(return_value='{"plan": [{"tool": "pause_music", "args": {}}, {"tool": "open_app", "args": {"app": "vscode"}}]}')
+
+        res = brain.plan_and_execute("Pause the music and open VS Code")
+        self.assertIn("Playback paused", res)
+        self.assertIn("Visual Studio Code", res)
+
+        ev = threading.Event()
+        ev.set()
+        cancelled = brain.plan_and_execute("open chrome", cancel_event=ev, plan_override=[{"tool": "open_app", "args": {"app": "chrome"}}])
+        self.assertIn("cancelled", cancelled.lower())
+
+    def test_vscode_create_project_backup_and_fix_and_run(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            old_dir = self.dj.vscode_controller.output_dir
+            try:
+                self.dj.vscode_controller.output_dir = Path(tmp)
+                self.dj.vscode_controller.open_in_vscode = MagicMock(return_value="Opened")
+                proj_dir, msg = self.dj.vscode_controller.create_project("DemoBot")
+                self.assertTrue((proj_dir / "main.py").exists())
+                self.assertIn("DemoBot", msg)
+
+                buggy = proj_dir / "buggy.py"
+                buggy.write_text("print(1 / 0)\n", encoding="utf-8")
+                self.dj.ai.query = MagicMock(return_value="print('fixed_ok')\n")
+                res = self.dj.vscode_controller.fix_and_run(buggy, self.dj.ai)
+                self.assertIn("fixed_ok", res)
+                self.assertTrue((proj_dir / "buggy.py.bak").exists())
+
+                search_res = self.dj.vscode_controller.search_in_project("fixed_ok", proj_dir)
+                self.assertIn("buggy.py", search_res)
+
+                blocked = self.dj.vscode_controller.run_terminal_command("rm -rf /", cwd=proj_dir, safety_layer=self.dj.safety_layer)
+                self.assertIn("CONFIRM_TERMINAL", blocked)
+            finally:
+                self.dj.vscode_controller.output_dir = old_dir
+
+    def test_productivity_suite_calculator_units_notes_timers(self):
+        p = self.dj.productivity
+        self.assertIn("20", p.calculate("sqrt(144) + 2^3"))
+        self.assertIn("6.2137", p.convert_units(10, "km", "miles"))
+        self.assertIn("212.0", p.convert_units(100, "c", "f"))
+        self.assertIn("Saved note", p.add_note("Buy milk"))
+        self.assertIn("Buy milk", p.list_notes())
+        self.assertIn("Reminder set", p.add_reminder("Standup", 10))
+        self.assertIn("Standup", p.list_reminders())
+        self.assertIn("Timer", p.set_timer(30, "Tea"))
+        self.assertEqual(p.cancel_timers(), 1)
+
+    def test_background_task_queue_retry_and_cancel(self):
+        import time
+
+        q = self.dj.task_queue
+        attempts = {"n": 0}
+
+        def _flaky():
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                raise RuntimeError("transient")
+            return "done_ok"
+
+        tid = q.submit("flaky", _flaky, resource="fs", retries=1)
+        for _ in range(30):
+            if q.tasks[tid]["status"] == "completed":
+                break
+            time.sleep(0.05)
+        self.assertEqual(q.tasks[tid]["status"], "completed")
+        self.assertEqual(q.tasks[tid]["result"], "done_ok")
+        self.assertEqual(self.dj.cancel_active_tasks(), 0)
+
+    def test_context_memory_project_and_secret_redaction(self):
+        cm = self.dj.context_memory
+        cm.set_active_project("/tmp/my_ai_app")
+        self.assertEqual(cm.resolve_reference("open that project again"), "/tmp/my_ai_app")
+        cm.add_interaction("set api_key=sk-1234567890abcdef12345", target="config")
+        self.assertNotIn("sk-1234567890abcdef12345", cm.memory[-1]["command"])
+        self.assertIn("[REDACTED]", cm.memory[-1]["command"])
+        info = cm.inspect_memory()
+        self.assertEqual(info["active_project"], "/tmp/my_ai_app")
+
 
 if __name__ == "__main__":
     unittest.main()
