@@ -8,9 +8,14 @@ Created by Singh Industries - Engineered by Mr. Prabhnoor Singh
 from concurrent.futures import ThreadPoolExecutor
 import ast
 import os
+import socket
 import time
 import threading
 import requests
+import urllib3.util.connection as _urllib3_cn
+
+# Force IPv4 for requests/urllib3 so dual-stack IPv6 blackholes don't stall API/YouTube calls for 30s+
+_urllib3_cn.allowed_gai_family = lambda: socket.AF_INET
 import platform
 import subprocess
 import webbrowser
@@ -1142,22 +1147,53 @@ class YouTubeMusicController:
     
     @safe_execution
     def search_youtube(self, query: str, max_results: int = 5) -> List[Dict[str, Any]]:
-        """Search YouTube for videos"""
+        """Search YouTube quickly via IPv4 HTML ytInitialData (~1s), falling back to yt-dlp."""
+        import urllib.parse
+        try:
+            q_enc = urllib.parse.quote(query.strip())
+            resp = requests.get(
+                f"https://www.youtube.com/results?search_query={q_enc}",
+                headers={"User-Agent": "Mozilla/5.0"},
+                timeout=6,
+            )
+            if resp.status_code == 200:
+                m = re.search(r"var ytInitialData = (\{.*?\});</script>", resp.text)
+                if m:
+                    raw = m.group(1)
+                    hits = []
+                    for vid, title in re.findall(
+                        r'"videoRenderer":\{"videoId":"([A-Za-z0-9_-]{11})".*?"title":\{"runs":\[\{"text":"([^"]+)"',
+                        raw,
+                    ):
+                        hits.append({
+                            'title': title.encode('utf-8').decode('unicode_escape', errors='ignore') if '\\u' in title else title,
+                            'url': f"https://www.youtube.com/watch?v={vid}",
+                            'duration': 0,
+                            'thumbnail': '',
+                            'uploader': 'YouTube',
+                        })
+                        if len(hits) >= max_results:
+                            break
+                    if hits:
+                        return hits
+        except Exception as e:
+            logger.debug(f"Fast YouTube HTML search fallback to yt-dlp: {e}")
+
         if not YOUTUBE_DL_AVAILABLE:
             return []
-        
+
         try:
             ydl_opts = {
                 'quiet': True,
                 'no_warnings': True,
                 'extract_flat': True,
+                'source_address': '0.0.0.0',
+                'socket_timeout': 6,
                 'force_generic_extractor': False,
             }
-            
             with youtube_dl.YoutubeDL(ydl_opts) as ydl:
                 search_query = f"ytsearch{max_results}:{query}"
                 info = ydl.extract_info(search_query, download=False)
-                
                 if 'entries' in info:
                     results = []
                     for entry in info['entries']:
@@ -1170,7 +1206,6 @@ class YouTubeMusicController:
                                 'uploader': entry.get('uploader', 'Unknown'),
                             })
                     return results
-            
             return []
         except Exception as e:
             logger.error(f"YouTube search error: {e}")
@@ -1199,17 +1234,27 @@ class YouTubeMusicController:
             # Log music
             self.data_manager.log_music(title, artist)
             
-            # Set up yt-dlp options
+            # Set up yt-dlp options (IPv4 + tight timeout)
             ydl_opts = {
                 'format': 'bestaudio/best' if audio_only else 'best',
                 'quiet': True,
                 'no_warnings': True,
+                'source_address': '0.0.0.0',
+                'socket_timeout': 6,
+                'extractor_args': {'youtube': {'player_client': ['android', 'web']}},
                 'outtmpl': str(self.cache_dir / '%(title)s.%(ext)s'),
             }
             
-            # Extract video info
-            with youtube_dl.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(url_or_query, download=False)
+            # Extract video info (if VLC isn't available or extraction fails, open directly in browser)
+            if not self.vlc_player:
+                webbrowser.open(url_or_query)
+                return f"Playing in browser: {title} by {artist}, sir."
+            try:
+                with youtube_dl.YoutubeDL(ydl_opts) as ydl:
+                    info = ydl.extract_info(url_or_query, download=False)
+            except Exception:
+                webbrowser.open(url_or_query)
+                return f"Playing in browser: {title} by {artist}, sir."
                 
                 if not info:
                     return "Could not retrieve video information, sir."
@@ -2198,6 +2243,8 @@ MULTILINGUAL INTELLIGENCE:
             "max_tokens": self.config.get("max_tokens", 700),
             "stream": False
         }
+        if "gemini-2.5" in str(self.model).lower():
+            payload["reasoning"] = {"effort": "none"}
 
         try:
             response = self.session.post(
@@ -2236,6 +2283,8 @@ MULTILINGUAL INTELLIGENCE:
             "max_tokens": self.config.get("max_tokens", 700),
             "stream": True
         }
+        if "gemini-2.5" in str(self.model).lower():
+            payload["reasoning"] = {"effort": "none"}
 
         full_text = []
         sentence_buf = ""
@@ -4054,7 +4103,9 @@ class EnhancedCommandProcessor(CommandProcessor):
     
     def _handle_play_music(self, cmd, cmd_lower):
         """Play music from YouTube"""
-        query = self._extract_after(cmd, " named ", " called ", " by ", "play music ", "play song ")
+        query = self._extract_after(cmd, " named ", " called ", "play music ", "play song ", " by ")
+        if query:
+            query = re.sub(r'^(?:of|by|for)\s+', '', query.strip(), flags=re.IGNORECASE).strip()
         if query:
             return self.jarvis.music_controller.search_and_play(query)
         return "What song would you like me to play, sir?"
@@ -5089,7 +5140,28 @@ class AutonomousTaskBrain:
         return True
 
     def parse_plan(self, utterance: str) -> List[Dict[str, Any]]:
-        """Ask AIInterface to decompose a natural request into verified tool calls."""
+        """Fast-path common desktop/media/browser compound instructions locally; fall back to LLM planner."""
+        ul = utterance.strip().lower()
+        fast_plan: List[Dict[str, Any]] = []
+
+        # Fast-path compound or natural desktop actions (<1ms, zero LLM round-trip)
+        if re.search(r'\bpause\b.*\b(music|song)\b.*\band\b.*\bopen\b', ul):
+            app_m = re.search(r'\bopen\s+([a-z0-9 ._-]+)$', ul)
+            fast_plan.append({"tool": "pause_music", "args": {}})
+            if app_m:
+                fast_plan.append({"tool": "open_app", "args": {"app": app_m.group(1).strip()}})
+            return fast_plan
+        if re.search(r'\b(increase|raise|turn up)\b.*\bvolume\b.*\band\b.*\b(skip|next)\b', ul):
+            return [{"tool": "volume_up", "args": {"steps": 5}}, {"tool": "next_song", "args": {}}]
+        m_open_search = re.search(r'\bopen\s+(?:chrome|safari|browser)\s+and\s+search\s+(?:for\s+)?(.+)$', ul)
+        if m_open_search:
+            return [{"tool": "open_app", "args": {"app": "chrome"}}, {"tool": "web_search", "args": {"query": m_open_search.group(1).strip()}}]
+        m_folder = re.search(r'\bcreate\s+(?:a\s+)?folder\s+(?:called|named)\s+([A-Za-z0-9_\- ]+)', utterance, re.IGNORECASE)
+        if m_folder and not self._COMPOUND_MARKERS.search(ul.replace(m_folder.group(0).lower(), "")):
+            return [{"tool": "create_folder", "args": {"path": m_folder.group(1).strip()}}]
+        if re.search(r'\btake\s+(?:a\s+)?screenshot\b', ul):
+            return [{"tool": "take_screenshot", "args": {}}]
+
         tool_names = ", ".join(sorted(self.tools.keys()))
         active_proj = self.jarvis.context_memory.active_project or "none"
         planner_prompt = (
@@ -5279,8 +5351,11 @@ class JarvisMarkIEnhanced:
         """Pre-cache common responses for faster processing"""
         self.response_cache = {
             "hello": "Hello, sir. How may I assist you?",
+            "hello jarvis": "Hello, sir. How may I assist you?",
             "hi": "Hello, sir. What can I do for you?",
+            "hi jarvis": "Hey there, sir. What can I do for you?",
             "hey": "Hey there, sir. Ready for your commands.",
+            "hey jarvis": "Hey there, sir. Ready for your commands.",
             "time": lambda: f"The current time is {datetime.now().strftime('%I:%M %p')}, sir.",
             "date": lambda: f"Today is {datetime.now().strftime('%A, %B %d, %Y')}, sir.",
             "weather": lambda: self.weather_service.get_weather(None),
@@ -5630,6 +5705,13 @@ class JarvisMarkIEnhanced:
         # Add to context memory
         self.context_memory.add_interaction(command)
 
+        # Fast-path pre-cached greetings/instant queries (<1ms)
+        cached = self.response_cache.get(command.strip().lower())
+        if cached is not None:
+            result = cached() if callable(cached) else cached
+            self.set_state(SystemState.IDLE)
+            return result
+
         # Process through command processor
         result = self.command_processor.process(command)
 
@@ -5682,7 +5764,8 @@ class JarvisMarkIEnhanced:
             self.last_user_language = detected_style
 
         self.context_memory.add_interaction(command)
-        result = self.command_processor.process(command)
+        cached = self.response_cache.get(command.strip().lower())
+        result = (cached() if callable(cached) else cached) if cached is not None else self.command_processor.process(command)
 
         if result == "SESSION_END":
             self.active_session = False
