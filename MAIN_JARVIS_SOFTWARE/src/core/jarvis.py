@@ -7,7 +7,6 @@ Created by Singh Industries - Engineered by Mr. Prabhnoor Singh
 
 from concurrent.futures import ThreadPoolExecutor
 import os
-import sys
 import time
 import threading
 import requests
@@ -22,8 +21,7 @@ import random
 import shutil
 import psutil
 import pyautogui
-import pyperclip
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 from typing import Optional, Dict, List, Any, Tuple
 from dataclasses import dataclass, asdict, field
@@ -529,7 +527,7 @@ class SystemAwarenessMonitor:
                             'message': f'Battery at {battery.percent}%. Connect power.',
                             'timestamp': datetime.now()
                         })
-            except:
+            except Exception:
                 pass
         except Exception as e:
             logger.error(f"System health check error: {e}")
@@ -1075,7 +1073,7 @@ class YouTubeMusicController:
             try:
                 self.vlc_instance = vlc.Instance('--no-xlib --quiet')
                 self.vlc_player = self.vlc_instance.media_player_new()
-            except:
+            except Exception:
                 self.vlc_player = None
         
         # Cache directory for downloads (fall back to system temp dir if home cache is not writable)
@@ -1201,7 +1199,7 @@ class YouTubeMusicController:
                                 duration_str = f" ({minutes}:{seconds:02d})"
                             
                             return f"Now playing: {title} by {artist}{duration_str}, sir."
-                    except:
+                    except Exception:
                         pass  # Fall through to browser method
                 
                 # Fallback: Open in browser
@@ -1221,7 +1219,7 @@ class YouTubeMusicController:
                     if state == vlc.State.Ended:
                         self.is_playing = False
                         self._play_next()
-                except:
+                except Exception:
                     pass
             time.sleep(1)
     
@@ -1487,7 +1485,7 @@ class EnhancedSpeechManager:
             if result.returncode == 0:
                 self.linux_engines['espeak'] = {'available': True, 'quality': 'standard'}
                 print("✓ Linux TTS: espeak-ng available")
-        except:
+        except Exception:
             pass
         
         # Check for festival
@@ -1496,7 +1494,7 @@ class EnhancedSpeechManager:
             if result.returncode == 0:
                 self.linux_engines['festival'] = {'available': True, 'quality': 'good'}
                 print("✓ Linux TTS: festival available")
-        except:
+        except Exception:
             pass
         
         # Check for Google TTS via gTTS
@@ -2885,7 +2883,7 @@ Disk: {disk.percent}% ({disk.used / (1024**3):.1f}GB / {disk.total / (1024**3):.
             if battery:
                 status = "charging" if battery.power_plugged else "discharging"
                 info += f"\nBattery: {battery.percent}% ({status})"
-        except:
+        except Exception:
             pass
         
         return info
@@ -2927,7 +2925,7 @@ class WeatherService:
                     import geocoder
                     g = geocoder.ip('me')
                     city = g.city if g.city else "Ludhiana"
-                except:
+                except Exception:
                     city = "Ludhiana"
             
             url = f"https://{self.api_host}/current.json"
@@ -3558,7 +3556,7 @@ class EnhancedCommandProcessor(CommandProcessor):
                 volume_str = cmd_lower.split("to ", 1)[1].strip()
                 volume = int(re.search(r'\d+', volume_str).group())
                 return self.jarvis.music_controller.set_volume(volume)
-            except:
+            except Exception:
                 return "Please specify a volume level between 0 and 100, sir."
         return "What volume level would you like, sir?"
     

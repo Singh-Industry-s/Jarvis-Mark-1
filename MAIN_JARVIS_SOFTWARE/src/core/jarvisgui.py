@@ -5,9 +5,7 @@ Created by Singh Industries | Engineered by: Mr. Prabhnoor Singh
 """
 
 import sys
-import os
 import html
-import json
 import logging
 import random
 import math
@@ -21,8 +19,8 @@ from typing import Optional
 from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QFrame, QLabel, QPushButton, QLineEdit, QTextBrowser, QDialog,
-    QComboBox, QCheckBox, QFormLayout, QDialogButtonBox, QMessageBox,
-    QScrollArea, QInputDialog, QSizePolicy,
+    QComboBox, QCheckBox, QFormLayout, QDialogButtonBox,
+    QScrollArea, QInputDialog,
 )
 from PyQt5.QtCore import Qt, QTimer, QThread, pyqtSignal, QRect, QRectF, QPointF, QUrl
 from PyQt5.QtGui import (

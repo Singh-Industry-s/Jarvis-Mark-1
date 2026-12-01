@@ -1,7 +1,7 @@
 import os
 import math
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont, ImageFilter
+from PIL import Image, ImageDraw, ImageFont
 import imageio
 
 # Configuration
