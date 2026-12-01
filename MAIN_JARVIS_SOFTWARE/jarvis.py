@@ -260,7 +260,7 @@ class ConfigManager:
         default_config = {
             "api_key": os.environ.get("OPENROUTER_API_KEY", ""),
             "api_url": "https://openrouter.ai/api/v1/chat/completions",
-            "model": "google/gemini-2.5-flash",
+            "model": "openai/gpt-4o-mini",
             "weather_api_key": os.environ.get("WEATHER_API_KEY", ""),
             "weather_api_host": "weatherapi-com.p.rapidapi.com",
             "language": "en",
@@ -330,6 +330,8 @@ class ConfigManager:
                     file_config = json.load(f)
                     for key, value in file_config.items():
                         if key not in ["api_key", "weather_api_key"]:
+                            if key == "model" and value in ("google/gemini-2.5-flash", "google/gemini-2.0-flash-exp:free"):
+                                value = "openai/gpt-4o-mini"
                             default_config[key] = value
             except Exception as e:
                 logger.error(f"Error loading config: {e}")
@@ -2247,11 +2249,28 @@ MULTILINGUAL INTELLIGENCE:
             payload["reasoning"] = {"effort": "none"}
 
         try:
-            response = self.session.post(
-                self.api_url,
-                json=payload,
-                timeout=self.config.get('ai_timeout', 12)
-            )
+            models_to_try = [self.model] + [
+                m for m in ("openai/gpt-4o-mini", "meta-llama/llama-3.3-70b-instruct", "qwen/qwen3.8-flash", "openai/gpt-4.1-nano")
+                if m != self.model
+            ]
+            response = None
+            for candidate_model in models_to_try:
+                payload["model"] = candidate_model
+                if "gemini-2.5" in candidate_model.lower():
+                    payload["reasoning"] = {"effort": "none"}
+                else:
+                    payload.pop("reasoning", None)
+                response = self.session.post(
+                    self.api_url,
+                    json=payload,
+                    timeout=self.config.get('ai_timeout', 12)
+                )
+                if response.status_code == 404:
+                    logger.warning(f"Model {candidate_model} returned 404 on OpenRouter; trying fallback...")
+                    continue
+                if candidate_model != self.model:
+                    self.model = candidate_model
+                break
             response.raise_for_status()
             response.encoding = "utf-8"
 
@@ -2289,41 +2308,57 @@ MULTILINGUAL INTELLIGENCE:
         full_text = []
         sentence_buf = ""
         try:
-            with self.session.post(
-                self.api_url,
-                json=payload,
-                timeout=self.config.get('ai_timeout', 12),
-                stream=True,
-            ) as resp:
-                resp.raise_for_status()
-                resp.encoding = "utf-8"
-                for raw_bytes in resp.iter_lines(decode_unicode=False):
-                    if cancel_event and cancel_event.is_set():
-                        break
-                    if not raw_bytes:
+            models_to_try = [self.model] + [
+                m for m in ("openai/gpt-4o-mini", "meta-llama/llama-3.3-70b-instruct", "qwen/qwen3.8-flash", "openai/gpt-4.1-nano")
+                if m != self.model
+            ]
+            for candidate_model in models_to_try:
+                payload["model"] = candidate_model
+                if "gemini-2.5" in candidate_model.lower():
+                    payload["reasoning"] = {"effort": "none"}
+                else:
+                    payload.pop("reasoning", None)
+                with self.session.post(
+                    self.api_url,
+                    json=payload,
+                    timeout=self.config.get('ai_timeout', 12),
+                    stream=True,
+                ) as resp:
+                    if resp.status_code == 404:
+                        logger.warning(f"Streaming model {candidate_model} returned 404; trying fallback...")
                         continue
-                    raw_line = raw_bytes.decode("utf-8", errors="replace") if isinstance(raw_bytes, (bytes, bytearray)) else raw_bytes
-                    if not raw_line.startswith("data:"):
-                        continue
-                    data_str = raw_line[5:].strip()
-                    if data_str == "[DONE]":
-                        break
-                    try:
-                        chunk = json.loads(data_str)
-                        delta = chunk["choices"][0].get("delta", {}).get("content", "")
-                    except Exception:
-                        continue
-                    if not delta:
-                        continue
-                    full_text.append(delta)
-                    sentence_buf += delta
-                    if on_token:
-                        on_token(delta)
-                    # Emit sentence early if we hit sentence boundary and have enough words
-                    if on_sentence and len(sentence_buf.strip()) >= 14 and re.search(r'[.!?।]\s*$', sentence_buf):
-                        sent = sentence_buf.strip()
-                        sentence_buf = ""
-                        on_sentence(sent)
+                    if candidate_model != self.model:
+                        self.model = candidate_model
+                    resp.raise_for_status()
+                    resp.encoding = "utf-8"
+                    for raw_bytes in resp.iter_lines(decode_unicode=False):
+                        if cancel_event and cancel_event.is_set():
+                            break
+                        if not raw_bytes:
+                            continue
+                        raw_line = raw_bytes.decode("utf-8", errors="replace") if isinstance(raw_bytes, (bytes, bytearray)) else raw_bytes
+                        if not raw_line.startswith("data:"):
+                            continue
+                        data_str = raw_line[5:].strip()
+                        if data_str == "[DONE]":
+                            break
+                        try:
+                            chunk = json.loads(data_str)
+                            delta = chunk["choices"][0].get("delta", {}).get("content", "")
+                        except Exception:
+                            continue
+                        if not delta:
+                            continue
+                        full_text.append(delta)
+                        sentence_buf += delta
+                        if on_token:
+                            on_token(delta)
+                        # Emit sentence early if we hit sentence boundary and have enough words
+                        if on_sentence and len(sentence_buf.strip()) >= 14 and re.search(r'[.!?।]\s*$', sentence_buf):
+                            sent = sentence_buf.strip()
+                            sentence_buf = ""
+                            on_sentence(sent)
+                    break
 
             if on_sentence and sentence_buf.strip() and not (cancel_event and cancel_event.is_set()):
                 on_sentence(sentence_buf.strip())
@@ -3856,6 +3891,8 @@ class CommandProcessor:
                 lang = 'cpp' if candidate == 'c++' else candidate
                 break
         code = self.jarvis.vscode_controller.generate_code(self.jarvis.ai, task, language=lang)
+        if not code or code.startswith("I'm having trouble connecting") or code.startswith("That took a little too long"):
+            return code or "Could not generate code right now, sir."
         # Strip markdown fences if the model wrapped the code
         fence_match = re.search(r'```(?:\w+)?\n([\s\S]*?)```', code or '')
         if fence_match:
@@ -4104,10 +4141,14 @@ class EnhancedCommandProcessor(CommandProcessor):
     def _handle_play_music(self, cmd, cmd_lower):
         """Play music from YouTube"""
         query = self._extract_after(cmd, " named ", " called ", "play music ", "play song ", " by ")
+        if not query and "play " in cmd_lower:
+            query = cmd.split("play ", 1)[1].strip()
         if query:
             query = re.sub(r'^(?:of|by|for)\s+', '', query.strip(), flags=re.IGNORECASE).strip()
-        if query:
+        if query and query.lower() not in ('music', 'song', 'songs', 'some music', 'a song'):
             return self.jarvis.music_controller.search_and_play(query)
+        if query and query.lower() in ('music', 'song', 'songs', 'some music', 'a song'):
+            return self.jarvis.music_controller.get_trending_music()
         return "What song would you like me to play, sir?"
     
     def _handle_play_youtube(self, cmd, cmd_lower):
