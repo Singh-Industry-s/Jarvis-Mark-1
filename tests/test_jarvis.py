@@ -114,7 +114,7 @@ class TestJarvisBackend(unittest.TestCase):
         self.dj.whatsapp_controller.make_call = MagicMock(return_value="Calling alex (video call), sir...")
         res = self.proc.process("video call Alex")
         self.assertEqual(res, "Calling alex (video call), sir...")
-        self.dj.whatsapp_controller.make_call.assert_called_once_with("alex", video=True)
+        self.dj.whatsapp_controller.make_call.assert_called_once_with("Alex", video=True)
 
         self.dj.whatsapp_controller.get_call_history = MagicMock(return_value="No call history available.")
         self.assertEqual(self.proc.process("call history"), "No call history available.")
@@ -714,6 +714,47 @@ class TestStreamingPipeline(unittest.TestCase):
         self.assertIn("[REDACTED]", cm.memory[-1]["command"])
         info = cm.inspect_memory()
         self.assertEqual(info["active_project"], "/tmp/my_ai_app")
+
+    def test_music_extraction_hinglish_and_fallback(self):
+        cp = self.dj.command_processor
+        self.assertEqual(cp._extract_music_query("Play Karan Aujla."), "Karan Aujla")
+        self.assertEqual(cp._extract_music_query("Play Karan Aujla songs on YouTube."), "Karan Aujla songs")
+        self.assertEqual(cp._extract_music_query("Play Softly by Karan Aujla."), "Softly by Karan Aujla")
+        self.assertEqual(cp._extract_music_query("JARVIS, Karan Aujla ka gana chala."), "Karan Aujla")
+        self.assertEqual(cp._extract_music_query("Bhai, Diljit ke songs laga."), "Diljit")
+        self.assertEqual(cp._extract_music_query("Open YouTube and play Softly."), "Softly")
+
+        # Spotify unavailable -> automatic fallback to search_and_play
+        self.dj.music_controller.search_and_play = MagicMock(return_value="Playing Karan Aujla on YouTube")
+        with patch("jarvis.Path.exists", return_value=False):
+            res = self.dj.music_controller.play_spotify("Karan Aujla")
+        self.assertIn("YouTube", res)
+        self.dj.music_controller.search_and_play.assert_called_once_with("Karan Aujla")
+
+        # Empty query never hits search_youtube; open_youtube never passes empty query
+        self.dj.web_automation.open_url = MagicMock(return_value="Opening https://www.youtube.com, sir.")
+        self.assertIn("youtube.com", self.dj.process_command("open youtube"))
+
+    def test_whatsapp_contact_extraction_hinglish_and_call_verification(self):
+        cp = self.dj.command_processor
+        self.assertEqual(cp._extract_whatsapp_contact("Call Dad on WhatsApp.", "call dad on whatsapp."), "Dad")
+        self.assertEqual(cp._extract_whatsapp_contact("WhatsApp call Mom.", "whatsapp call mom."), "Mom")
+        self.assertEqual(cp._extract_whatsapp_contact("Open WhatsApp and call Prabh.", "open whatsapp and call prabh."), "Prabh")
+        self.assertEqual(cp._extract_whatsapp_contact("WhatsApp pe Dad ko call laga.", "whatsapp pe dad ko call laga."), "Dad")
+        self.assertEqual(cp._extract_whatsapp_contact("Mummy ko WhatsApp video call kar.", "mummy ko whatsapp video call kar."), "Mummy")
+
+        # Vague contact asks for clarification instead of randomly calling
+        vague = self.dj.whatsapp_controller.make_call("my friend")
+        self.assertIn("Which contact", vague)
+
+        # Verified ringing vs logged_out vs not_installed
+        wc = self.dj.whatsapp_controller
+        wc.os_type = "Darwin"
+        wc._macos_whatsapp_call_ui = MagicMock(return_value=("ringing", "Initiated WhatsApp voice call to Dad (ringing/connecting), sir."))
+        self.assertIn("ringing", wc.make_call("Dad"))
+
+        wc._macos_whatsapp_call_ui = MagicMock(return_value=("logged_out", "WhatsApp appears to be logged out."))
+        self.assertIn("logged out", wc.make_call("Dad"))
 
 
 if __name__ == "__main__":

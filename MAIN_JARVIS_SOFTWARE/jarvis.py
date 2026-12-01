@@ -1213,29 +1213,68 @@ class YouTubeMusicController:
             logger.error(f"YouTube search error: {e}")
             return []
     
+    def _open_in_browser(self, url: str) -> bool:
+        """Open URL in Chrome if available, else Safari, else default browser."""
+        try:
+            if platform.system() == 'Darwin':
+                for browser in ('Google Chrome', 'Safari'):
+                    if Path(f'/Applications/{browser}.app').exists():
+                        subprocess.Popen(['open', '-a', browser, url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                        return True
+            webbrowser.open(url)
+            return True
+        except Exception as e:
+            logger.debug(f"Browser open error: {e}")
+            return False
+
     @safe_execution
     def play_youtube(self, url_or_query: str, audio_only: bool = True) -> str:
         """Play YouTube video or audio"""
+        """Play YouTube video or audio with intelligent browser auto-play fallback."""
+        import urllib.parse
+        query_clean = (url_or_query or "").strip()
+        if not query_clean:
+            return "What song or video would you like me to play, sir?"
+
         try:
+            title = query_clean
+            artist = "YouTube"
             # If it's a query, search first
             if not url_or_query.startswith(('http://', 'https://', 'www.')):
                 results = self.search_youtube(url_or_query, max_results=1)
+            if not query_clean.startswith(('http://', 'https://', 'www.')):
+                results = self.search_youtube(query_clean, max_results=3)
                 if results:
+                    self.playlist = results
                     url_or_query = results[0]['url']
                     title = results[0]['title']
                     artist = results[0]['uploader']
                 else:
                     return f"No results found for '{url_or_query}', sir."
+                    search_url = f"https://www.youtube.com/results?search_query={urllib.parse.quote(query_clean)}"
+                    self._open_in_browser(search_url)
+                    return f"Opened YouTube search for {query_clean} in your browser, sir."
             else:
                 title = "Unknown"
                 artist = "Unknown"
             
+                url_or_query = query_clean
+
             # Stop any current playback
             self.stop()
             
+
             # Log music
             self.data_manager.log_music(title, artist)
             
+
+            # If VLC isn't available, open the direct watch URL in browser so YouTube auto-plays it
+            if not self.vlc_player or not YOUTUBE_DL_AVAILABLE:
+                self._open_in_browser(url_or_query)
+                self.current_media = MediaItem(title=title, artist=artist, url=url_or_query, media_type=MediaType.YOUTUBE_VIDEO)
+                self.is_playing = True
+                return f"Playing {title} on YouTube in your browser, sir."
+
             # Set up yt-dlp options (IPv4 + tight timeout)
             ydl_opts = {
                 'format': 'bestaudio/best' if audio_only else 'best',
@@ -1251,12 +1290,17 @@ class YouTubeMusicController:
             if not self.vlc_player:
                 webbrowser.open(url_or_query)
                 return f"Playing in browser: {title} by {artist}, sir."
+
             try:
                 with youtube_dl.YoutubeDL(ydl_opts) as ydl:
                     info = ydl.extract_info(url_or_query, download=False)
             except Exception:
                 webbrowser.open(url_or_query)
                 return f"Playing in browser: {title} by {artist}, sir."
+                self._open_in_browser(url_or_query)
+                self.current_media = MediaItem(title=title, artist=artist, url=url_or_query, media_type=MediaType.YOUTUBE_VIDEO)
+                self.is_playing = True
+                return f"Playing {title} on YouTube in your browser, sir."
                 
                 if not info:
                     return "Could not retrieve video information, sir."
@@ -1421,6 +1465,7 @@ class YouTubeMusicController:
     @safe_execution
     def play_spotify(self, query: str = "") -> str:
         """Open/play Spotify track or search if Spotify is installed."""
+        """Play on Spotify if installed; automatically fall back to YouTube / browser if unavailable."""
         import urllib.parse
         if platform.system() == 'Darwin':
             spotify_app = Path('/Applications/Spotify.app')
@@ -1434,6 +1479,23 @@ class YouTubeMusicController:
             subprocess.run(['osascript', '-e', 'tell application "Spotify" to play'], capture_output=True, timeout=3)
             return "Playing Spotify, sir."
         return self.search_and_play(query) if query else "Spotify control is supported on macOS, sir."
+        clean_q = (query or "").strip()
+        if platform.system() == 'Darwin' and Path('/Applications/Spotify.app').exists():
+            try:
+                if clean_q:
+                    uri = f"spotify:search:{urllib.parse.quote(clean_q)}"
+                    subprocess.Popen(['open', uri], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    return f"Opening Spotify for {clean_q}, sir."
+                subprocess.Popen(['open', '-a', 'Spotify'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                subprocess.run(['osascript', '-e', 'tell application "Spotify" to play'], capture_output=True, timeout=3)
+                return "Playing Spotify, sir."
+            except Exception as e:
+                logger.warning(f"Spotify playback failed, falling back to YouTube: {e}")
+
+        # Priority fallback: Spotify unavailable -> YouTube -> Browser
+        if clean_q:
+            return self.search_and_play(clean_q)
+        return self.get_trending_music()
 
     @safe_execution
     def play_local_file(self, filepath: str) -> str:
@@ -1505,9 +1567,19 @@ class YouTubeMusicController:
     def search_and_play(self, query: str) -> str:
         """Search and play immediately"""
         results = self.search_youtube(query, max_results=3)
+        """Search and play with automatic YouTube -> Browser fallback (never passes empty query)."""
+        clean_q = (query or "").strip()
+        if not clean_q:
+            return "What song or artist would you like me to play, sir?"
+        results = self.search_youtube(clean_q, max_results=3)
         if results:
+            self.playlist = results
             return self.play_youtube(results[0]['url'])
         return f"No results found for '{query}', sir."
+        import urllib.parse
+        search_url = f"https://www.youtube.com/results?search_query={urllib.parse.quote(clean_q)}"
+        self._open_in_browser(search_url)
+        return f"Opened YouTube search for {clean_q} in your browser, sir."
     
     @safe_execution
     def get_trending_music(self) -> str:
@@ -2709,12 +2781,144 @@ class WhatsAppController:
         threading.Thread(target=_bg_send, daemon=True).start()
         return f"Sending message to {contact}, sir."
     
+    @staticmethod
+    def _clean_contact_name(contact: str) -> str:
+        """Normalize spoken contact name and strip trailing WhatsApp/Hinglish filler words."""
+        c = re.sub(r'[.?!,]+$', '', (contact or "").strip())
+        c = re.sub(r'\b(on whatsapp|in whatsapp|via whatsapp|whatsapp pe|whatsapp par|ko|call|video call|kar|karo|laga|lagao)\b', '', c, flags=re.IGNORECASE)
+        return re.sub(r'\s+', ' ', c).strip()
+
+    def _macos_whatsapp_call_ui(self, contact: str, video: bool = False) -> Tuple[str, str]:
+        """Automate WhatsApp Desktop on macOS via AppleScript UI scripting and verify call state.
+
+        Returns (status_code, human_message) where status_code in
+        {'ringing', 'chat_opened_no_button', 'logged_out', 'permission_denied', 'not_installed'}.
+        """
+        if not Path('/Applications/WhatsApp.app').exists():
+            return 'not_installed', "WhatsApp Desktop is not installed; opening WhatsApp Web instead."
+
+        # 1. Activate WhatsApp and verify window state
+        subprocess.run(['osascript', '-e', 'tell application "WhatsApp" to activate'], capture_output=True, timeout=4)
+        time.sleep(0.9)
+
+        inspect_script = '''
+        tell application "System Events"
+            if not (exists process "WhatsApp") then return "NO_PROCESS"
+            tell process "WhatsApp"
+                if (count of windows) is 0 then return "NO_WINDOW"
+                set wName to name of window 1
+                set uiText to ""
+                try
+                    set uiText to (description of every UI element of window 1) as string
+                end try
+                return wName & "|" & uiText
+            end tell
+        end tell
+        '''
+        res = subprocess.run(['osascript', '-e', inspect_script], capture_output=True, text=True, timeout=4)
+        if res.returncode != 0 and ('not allowed' in (res.stderr or '').lower() or '1002' in (res.stderr or '')):
+            return 'permission_denied', (
+                f"Opened WhatsApp, sir, but macOS Accessibility permission is required to click the call button for {contact}."
+            )
+        out_str = (res.stdout or "").strip()
+        if any(tok in out_str.lower() for tok in ('log in', 'qr code', 'link with phone', 'scan')):
+            return 'logged_out', "WhatsApp appears to be logged out. Please scan the QR code to sign in, sir."
+
+        # 2. Search contact and open the top conversation
+        pyautogui.hotkey('command', 'f')
+        time.sleep(0.35)
+        pyautogui.hotkey('command', 'a')
+        pyautogui.write(contact, interval=0.03)
+        time.sleep(0.8)
+        pyautogui.press('down')
+        time.sleep(0.2)
+        pyautogui.press('enter')
+        time.sleep(0.6)
+
+        # 3. Click the actual Voice/Video Call AXButton in WhatsApp's window
+        target_labels = (
+            '{"Video call", "Video Call", "Start video call"}'
+            if video
+            else '{"Voice call", "Voice Call", "Audio call", "Audio Call", "Call"}'
+        )
+        click_script = f'''
+        tell application "System Events"
+            tell process "WhatsApp"
+                set targetNames to {target_labels}
+                set allElems to entire contents of window 1
+                repeat with el in allElems
+                    try
+                        if class of el is button then
+                            set d to ""
+                            set t to ""
+                            try
+                                set d to (description of el) as string
+                            end try
+                            try
+                                set t to (title of el) as string
+                            end try
+                            repeat with nm in targetNames
+                                if (d contains (nm as string)) or (t contains (nm as string)) then
+                                    click el
+                                    return "CLICKED:" & nm
+                                end if
+                            end repeat
+                        end if
+                    end try
+                end repeat
+                return "BUTTON_NOT_FOUND"
+            end tell
+        end tell
+        '''
+        clk = subprocess.run(['osascript', '-e', click_script], capture_output=True, text=True, timeout=6)
+        clk_out = (clk.stdout or "").strip()
+
+        if not clk_out.startswith("CLICKED:"):
+            # Fallback shortcut for Electron/Catalyst builds
+            if video:
+                pyautogui.hotkey('command', 'shift', 'v')
+            else:
+                pyautogui.hotkey('command', 'shift', 'c')
+            time.sleep(0.8)
+        else:
+            time.sleep(0.8)
+
+        # 4. Verify whether a call window or active call state appeared
+        verify_script = '''
+        tell application "System Events"
+            tell process "WhatsApp"
+                if (count of windows) > 1 then return "CALL_WINDOW"
+                set allText to ""
+                try
+                    set allText to (name of every button of window 1) as string
+                end try
+                return "WIN:" & (name of window 1) & "|" & allText
+            end tell
+        end tell
+        '''
+        ver = subprocess.run(['osascript', '-e', verify_script], capture_output=True, text=True, timeout=4)
+        ver_out = (ver.stdout or "").lower()
+        if clk_out.startswith("CLICKED:") or "call_window" in ver_out or any(k in ver_out for k in ("ringing", "calling", "end call", "mute")):
+            call_kind = "video" if video else "voice"
+            return 'ringing', f"Initiated WhatsApp {call_kind} call to {contact} (ringing/connecting), sir."
+
+        return 'chat_opened_no_button', (
+            f"Opened {contact}'s chat in WhatsApp, sir, but could not verify the call button automatically. "
+            "Please check Accessibility permissions or click the Call icon."
+        )
+
     @safe_execution
     def make_call(self, contact: str, video: bool = False) -> str:
         """Make WhatsApp voice or video call without blocking voice response."""
+        """Make WhatsApp voice or video call with contact validation and UI verification."""
+        clean_contact = self._clean_contact_name(contact)
+        if not clean_contact or clean_contact.lower() in ('someone', 'anyone', 'friend', 'my friend', 'person', 'him', 'her'):
+            return "Which contact would you like me to call on WhatsApp, sir?"
+
         call_type = "video" if video else "voice"
         self.active_call = {'contact': contact, 'type': call_type, 'status': 'calling'}
         self.data_manager.log_call(call_type, contact, 'initiated')
+        self.active_call = {'contact': clean_contact, 'type': call_type, 'status': 'initiating'}
 
         def _bg_call():
             try:
@@ -2737,9 +2941,26 @@ class WhatsAppController:
                     pyautogui.hotkey('command', 'shift', 'c') if self.os_type == "Darwin" else pyautogui.hotkey('ctrl', 'shift', 'c')
             except Exception as e:
                 logger.error(f"WhatsApp call error: {e}")
+        if self.os_type == "Darwin":
+            status, msg = self._macos_whatsapp_call_ui(clean_contact, video=video)
+            if status == 'not_installed':
+                webbrowser.open('https://web.whatsapp.com')
+                self.active_call['status'] = 'web_fallback'
+                self.data_manager.log_call(call_type, clean_contact, 'web_fallback')
+                return (
+                    f"WhatsApp Desktop is not installed, so I opened WhatsApp Web for {clean_contact}, sir. "
+                    "Direct automated calling requires the WhatsApp Desktop app."
+                )
+            self.active_call['status'] = status
+            self.data_manager.log_call(call_type, clean_contact, status)
+            return msg
 
         threading.Thread(target=_bg_call, daemon=True).start()
         return f"Calling {contact} ({call_type} call), sir."
+        # Non-macOS fallback
+        self.data_manager.log_call(call_type, clean_contact, 'web_opened')
+        webbrowser.open('https://web.whatsapp.com')
+        return f"Opened WhatsApp Web for {clean_contact} ({call_type} call), sir. Please complete the call in the browser."
     
     @safe_execution
     def accept_call(self) -> str:
@@ -3809,17 +4030,38 @@ class CommandProcessor:
                 return self.jarvis.whatsapp_controller.send_message(contact, message)
         return "Please use format: send message to [contact]: [message], sir."
     
+    def _extract_whatsapp_contact(self, cmd: str, cmd_lower: str) -> str:
+        """Extract contact name from English and Hinglish WhatsApp call commands."""
+        # Hinglish: "WhatsApp pe Dad ko call laga" / "Mummy ko WhatsApp video call kar"
+        m_hi = re.search(r'(?:whatsapp\s+(?:pe|par)\s+)?(.+?)\s+ko\s+(?:whatsapp\s+)?(?:video\s+)?call\b', cmd, re.IGNORECASE)
+        if m_hi:
+            cand = re.sub(r'^(?:jarvis|bhai|hey|please|open\s+whatsapp\s+and)\s+', '', m_hi.group(1), flags=re.IGNORECASE).strip()
+            if cand:
+                return WhatsAppController._clean_contact_name(cand)
+        # English: "Call Dad on WhatsApp", "WhatsApp call Mom", "Video call Prabh on WhatsApp"
+        m_en = re.search(r'(?:video\s+call|call)\s+(.+)$', cmd, re.IGNORECASE)
+        if m_en:
+            return WhatsAppController._clean_contact_name(m_en.group(1))
+        return ""
+
     def _handle_whatsapp_call(self, cmd, cmd_lower):
         if "call " in cmd_lower:
             contact = cmd_lower.split("call ", 1)[1].strip()
+        contact = self._extract_whatsapp_contact(cmd, cmd_lower)
+        if contact:
             return self.jarvis.whatsapp_controller.make_call(contact, video=False)
         return "Who would you like me to call, sir?"
     
+        return "Who would you like me to call on WhatsApp, sir?"
+
     def _handle_whatsapp_video_call(self, cmd, cmd_lower):
         if "video call " in cmd_lower:
             contact = cmd_lower.split("video call ", 1)[1].strip()
+        contact = self._extract_whatsapp_contact(cmd, cmd_lower)
+        if contact:
             return self.jarvis.whatsapp_controller.make_call(contact, video=True)
         return "Who would you like to video call, sir?"
+        return "Who would you like to video call on WhatsApp, sir?"
     
     def _handle_accept_call(self, cmd, cmd_lower):
         return self.jarvis.whatsapp_controller.accept_call()
@@ -3846,10 +4088,25 @@ class CommandProcessor:
         return "What would you like me to search for, sir?"
     
     def _handle_youtube(self, cmd, cmd_lower):
+        # Compound: "Open YouTube and play Softly"
+        m_play = re.search(r'\byoutube\s+and\s+play\s+(.+)$', cmd, re.IGNORECASE)
+        if m_play:
+            q = self._extract_music_query(f"play {m_play.group(1).strip()}")
+            return self.jarvis.music_controller.search_and_play(q)
+        query = None
         if "for " in cmd_lower:
             query = cmd_lower.split("for ", 1)[1].strip()
+            query = cmd.split("for ", 1)[1].strip()
+        elif "youtube " in cmd_lower:
+            tail = cmd.split("youtube ", 1)[1].strip()
+            if tail and tail.lower() not in ('open', 'please'):
+                query = tail
+        if query:
+            query = re.sub(r'[.?!]+$', '', query).strip()
+        if query:
             return self.jarvis.web_automation.youtube_search(query)
         return self.jarvis.web_automation.youtube_search("")
+        return self.jarvis.web_automation.open_url("https://www.youtube.com")
     
     def _handle_chatgpt(self, cmd, cmd_lower):
         return self.jarvis.web_automation.open_chatgpt()
@@ -4077,6 +4334,14 @@ class EnhancedCommandProcessor(CommandProcessor):
             'play': self._handle_play,
             'play music': self._handle_play_music,
             'play song': self._handle_play_music,
+            'gana chala': self._handle_play_music,
+            'songs laga': self._handle_play_music,
+            'song laga': self._handle_play_music,
+            'ka gana': self._handle_play_music,
+            'ke songs': self._handle_play_music,
+            'call laga': self._handle_whatsapp_call,
+            'call kar': self._handle_whatsapp_call,
+            'video call kar': self._handle_whatsapp_video_call,
             'play youtube': self._handle_play_youtube,
             'play video': self._handle_play_video,
             'pause music': self._handle_pause_music,
@@ -4122,22 +4387,52 @@ class EnhancedCommandProcessor(CommandProcessor):
             'voice style': self._handle_voice_style,
         })
     
+    @staticmethod
+    def _extract_music_query(cmd: str) -> str:
+        """Extract clean artist/song/mood query from English and Hinglish commands."""
+        text = re.sub(r'[.?!]+$', '', (cmd or "").strip())
+        # Strip leading conversational prefixes
+        text = re.sub(r'^(?:hey\s+|hi\s+|ok\s+|okay\s+)?(?:jarvis|bhai|bro|please)[,\s]+', '', text, flags=re.IGNORECASE).strip()
+        # Hinglish: "<artist/song> ka gana chala" / "<artist> ke songs laga"
+        m_hi = re.search(r'^(.+?)\s+(?:ka|ke|ki)\s+(?:gana|gaana|song|songs|music)\s*(?:chala|chalao|laga|lagao|bajao|play)?$', text, re.IGNORECASE)
+        if m_hi:
+            return m_hi.group(1).strip()
+        # "Open YouTube and play Softly" -> "Softly"
+        m_yt_play = re.search(r'\bopen\s+youtube\s+and\s+play\s+(.+)$', text, re.IGNORECASE)
+        if m_yt_play:
+            text = m_yt_play.group(1).strip()
+        # Strip "play [music|song|video] [named|called]" prefix
+        text = re.sub(r'^(?:please\s+)?play\s+(?:(?:some|a|the)\s+)?(?:music|song|songs|video)?\s*(?:named|called|of|by|for)?\s*', '', text, flags=re.IGNORECASE).strip()
+        # Strip trailing "on youtube" / "on spotify"
+        text = re.sub(r'\s+on\s+(?:youtube\s+music|youtube|spotify)\s*$', '', text, flags=re.IGNORECASE).strip()
+        return text
+
     def _handle_play(self, cmd, cmd_lower):
         """Handle play command"""
         if "music" in cmd_lower or "song" in cmd_lower:
+        """Handle play command with Hinglish/English entity extraction and intelligent fallback."""
+        if "spotify" in cmd_lower:
+            query = self._extract_music_query(cmd)
+            return self.jarvis.music_controller.play_spotify(query)
+        if "music" in cmd_lower or "song" in cmd_lower or "gana" in cmd_lower or "gaana" in cmd_lower:
             return self._handle_play_music(cmd, cmd_lower)
         elif "video" in cmd_lower:
             return self._handle_play_video(cmd, cmd_lower)
         elif "youtube" in cmd_lower:
+        elif "youtube" in cmd_lower and "open youtube" not in cmd_lower:
             return self._handle_play_youtube(cmd, cmd_lower)
         
         # Default: search and play music
         if "play " in cmd_lower:
             query = cmd_lower.split("play ", 1)[1].strip()
+
+        query = self._extract_music_query(cmd)
+        if query:
             return self.jarvis.music_controller.search_and_play(query)
         
         return "What would you like me to play, sir?"
     
+
     def _handle_play_music(self, cmd, cmd_lower):
         """Play music from YouTube"""
         query = self._extract_after(cmd, " named ", " called ", "play music ", "play song ", " by ")
@@ -4146,8 +4441,14 @@ class EnhancedCommandProcessor(CommandProcessor):
         if query:
             query = re.sub(r'^(?:of|by|for)\s+', '', query.strip(), flags=re.IGNORECASE).strip()
         if query and query.lower() not in ('music', 'song', 'songs', 'some music', 'a song'):
+        """Play music from Spotify/YouTube/Browser without ever passing empty queries."""
+        query = self._extract_music_query(cmd)
+        if "spotify" in cmd_lower:
+            return self.jarvis.music_controller.play_spotify(query)
+        if query and query.lower() not in ('music', 'song', 'songs', 'some music', 'a song', 'gana', 'gaana'):
             return self.jarvis.music_controller.search_and_play(query)
         if query and query.lower() in ('music', 'song', 'songs', 'some music', 'a song'):
+        if query and query.lower() in ('music', 'song', 'songs', 'some music', 'a song', 'gana', 'gaana'):
             return self.jarvis.music_controller.get_trending_music()
         return "What song would you like me to play, sir?"
     
@@ -5197,6 +5498,10 @@ class AutonomousTaskBrain:
         m_open_search = re.search(r'\bopen\s+(?:chrome|safari|browser)\s+and\s+search\s+(?:for\s+)?(.+)$', ul)
         if m_open_search:
             return [{"tool": "open_app", "args": {"app": "chrome"}}, {"tool": "web_search", "args": {"query": m_open_search.group(1).strip()}}]
+        m_hi_search = re.search(r'\bchrome\s+kholo\s+(?:aur|and)\s+google\s+search\s+(?:karo|kar)?\s*(.*)$', ul)
+        if m_hi_search:
+            q = m_hi_search.group(1).strip() or "latest news"
+            return [{"tool": "open_app", "args": {"app": "chrome"}}, {"tool": "web_search", "args": {"query": q}}]
         m_folder = re.search(r'\bcreate\s+(?:a\s+)?folder\s+(?:called|named)\s+([A-Za-z0-9_\- ]+)', utterance, re.IGNORECASE)
         if m_folder and not self._COMPOUND_MARKERS.search(ul.replace(m_folder.group(0).lower(), "")):
             return [{"tool": "create_folder", "args": {"path": m_folder.group(1).strip()}}]
