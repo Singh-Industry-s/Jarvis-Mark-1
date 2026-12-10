@@ -1009,12 +1009,14 @@ class TestWindowsFeatures(unittest.TestCase):
         os.chdir(self._orig_cwd)
         self._tmpdir.cleanup()
 
+    @unittest.skipUnless(sys.platform.startswith("win"), "Windows-only test")
     def test_windows_safety_paths(self):
         self.assertFalse(self.sl.is_path_safe("C:\\Windows\\System32\\cmd.exe"))
         self.assertFalse(self.sl.is_path_safe("c:\\windows\\explorer.exe"))
         self.assertFalse(self.sl.is_path_safe("C:\\Program Files\\SomeApp"))
         self.assertTrue(self.sl.is_path_safe(str(self.tmp_path / "safe_note.txt")))
 
+    @unittest.skipUnless(sys.platform.startswith("win"), "Windows-only test")
     def test_windows_app_controller_open_close_and_window_ops(self):
         ac = jarvis.ApplicationController(jarvis.OSType.WINDOWS, self.cm)
         with patch("jarvis.os.startfile") as mock_start, patch("jarvis.subprocess.Popen") as mock_popen:
@@ -1033,6 +1035,7 @@ class TestWindowsFeatures(unittest.TestCase):
             self.assertIn("Closing vscode", res_close)
             mock_run.assert_called_with(["taskkill", "/IM", "Code.exe", "/F"], capture_output=True, text=True, timeout=5)
 
+    @unittest.skipUnless(sys.platform.startswith("win"), "Windows-only test")
     def test_windows_system_controller_lock_volume_and_info(self):
         sc = jarvis.SystemController(jarvis.OSType.WINDOWS, self.sl)
         with patch("jarvis.subprocess.run") as mock_run:
@@ -1055,6 +1058,7 @@ class TestWindowsFeatures(unittest.TestCase):
             self.assertIn("calculating", bat_str)
             self.assertNotIn("1193046", bat_str)
 
+    @unittest.skipUnless(sys.platform.startswith("win"), "Windows-only test")
     def test_windows_whatsapp_and_music_browser_fallback(self):
         wc = jarvis.WhatsAppController(self.cfg, self.dm)
         wc.os_type = "Windows"
@@ -1071,6 +1075,7 @@ class TestWindowsFeatures(unittest.TestCase):
             self.assertIn("Playing Test Track on YouTube in your browser", res_play)
             mock_browser.assert_called_once_with("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
 
+    @unittest.skipUnless(sys.platform.startswith("win"), "Windows-only test")
     def test_windows_vscode_venv_and_gtts_pygame_path(self):
         vc = jarvis.VSCodeController(self.cfg, self.dm)
         proj = self.tmp_path / "win_proj"

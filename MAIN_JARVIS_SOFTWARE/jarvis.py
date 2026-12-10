@@ -4295,7 +4295,10 @@ class WebAutomation:
     """Web and search automation"""
     
     def __init__(self):
-        self.default_browser = webbrowser.get()
+        try:
+            self.default_browser = webbrowser.get()
+        except Exception:
+            self.default_browser = None
     
     @safe_execution
     def open_browser(self) -> str:
