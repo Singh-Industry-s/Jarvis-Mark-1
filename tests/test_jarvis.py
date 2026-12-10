@@ -199,6 +199,7 @@ class TestJarvisBackend(unittest.TestCase):
             "choices": [{"message": {"content": "Today is Monday, sir."}}]
         }
         mock_resp.raise_for_status = MagicMock()
+        self.dj.ai.api_key = "test-openrouter-key"
         self.dj.ai.session.post = MagicMock(return_value=mock_resp)
 
         reply = self.dj.ai.query("what is today's date?")
@@ -374,6 +375,7 @@ class TestJarvisBackend(unittest.TestCase):
         mock_resp = MagicMock()
         mock_resp.json.return_value = {"choices": [{"message": {"content": "Got it, lightweight AI."}}]}
         mock_resp.raise_for_status = MagicMock()
+        self.dj.ai.api_key = "test-openrouter-key"
         self.dj.ai.session.post = MagicMock(return_value=mock_resp)
 
         self.dj.ai.query("I want to create an AI project", language_hint="hinglish")

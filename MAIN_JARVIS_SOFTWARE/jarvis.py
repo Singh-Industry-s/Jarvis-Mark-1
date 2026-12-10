@@ -51,7 +51,10 @@ import logging
 import random
 import shutil
 import psutil
-import pyautogui
+try:
+    import pyautogui
+except Exception:
+    pyautogui = None
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional, Dict, List, Any, Tuple
