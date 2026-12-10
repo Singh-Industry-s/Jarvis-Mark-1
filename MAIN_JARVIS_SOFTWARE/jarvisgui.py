@@ -4,9 +4,31 @@ Dynamic ARC Reactor | Double-Clap Activation | Expandable Audio+Text Conversatio
 Created by Singh Industries | Engineered by: Mr. Prabhnoor Singh
 """
 
+import os
 import sys
 import html
 import logging
+
+if (
+    sys.platform.startswith("win")
+    and os.environ.get("QT_QPA_PLATFORM", "").strip().lower() == "offscreen"
+    and "unittest" not in sys.modules
+    and "pytest" not in sys.modules
+):
+    os.environ["QT_QPA_PLATFORM"] = "windows"
+    try:
+        import ctypes
+        ctypes.windll.kernel32.SetEnvironmentVariableW("QT_QPA_PLATFORM", "windows")
+    except Exception:
+        pass
+
+for _stream_name in ("stdout", "stderr"):
+    _stream = getattr(sys, _stream_name, None)
+    if _stream is not None and hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
 import random
 import math
 import subprocess
@@ -15,14 +37,17 @@ import queue
 import time
 from pathlib import Path
 from datetime import datetime
-from typing import Optional
+from typing import Any, Optional, cast
 from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QFrame, QLabel, QPushButton, QLineEdit, QTextBrowser, QDialog,
     QComboBox, QCheckBox, QFormLayout, QDialogButtonBox,
     QScrollArea, QInputDialog,
 )
-from PyQt5.QtCore import Qt, QTimer, QThread, pyqtSignal, QRect, QRectF, QPointF, QUrl
+from PyQt5.QtCore import (
+    Qt, QEvent, QTimer, QThread, pyqtSignal, pyqtBoundSignal,
+    QRect, QRectF, QPointF, QUrl,
+)
 from PyQt5.QtGui import (
     QPainter, QColor, QPen, QBrush, QLinearGradient, QRadialGradient,
     QFont, QPolygonF,
@@ -32,15 +57,15 @@ import pygame
 import numpy as np
 
 try:
-    from jarvis import YOUTUBE_DL_AVAILABLE, JarvisMarkIEnhanced, SystemState
+    from jarvis import YOUTUBE_DL_AVAILABLE, JarvisMarkIEnhanced, SystemState, save_env_var
 except ImportError:
     try:
-        from .jarvis import YOUTUBE_DL_AVAILABLE, JarvisMarkIEnhanced, SystemState
+        from .jarvis import YOUTUBE_DL_AVAILABLE, JarvisMarkIEnhanced, SystemState, save_env_var
     except ImportError:
         _fallback_dir = Path(__file__).resolve().parents[2] / "MAIN_JARVIS_SOFTWARE"
         if _fallback_dir.exists() and str(_fallback_dir) not in sys.path:
             sys.path.insert(0, str(_fallback_dir))
-        from jarvis import YOUTUBE_DL_AVAILABLE, JarvisMarkIEnhanced, SystemState
+        from jarvis import YOUTUBE_DL_AVAILABLE, JarvisMarkIEnhanced, SystemState, save_env_var
 
 # ============================================================================
 # LOGGING SETUP
@@ -49,11 +74,34 @@ logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
     handlers=[
-        logging.FileHandler('jarvis_ultimate.log'),
+        logging.FileHandler('jarvis_ultimate.log', encoding='utf-8'),
         logging.StreamHandler()
     ]
 )
 logger = logging.getLogger('JARVIS_ULTIMATE')
+
+
+def _qt_signal(*types: Any) -> pyqtBoundSignal:
+    """Create a Qt signal typed as pyqtBoundSignal for static analysis."""
+    return cast(pyqtBoundSignal, pyqtSignal(*types))
+
+
+def _primary_screen_geometry() -> QRect:
+    """Return primary screen geometry with a safe fallback."""
+    screen = QApplication.primaryScreen()
+    return screen.geometry() if screen is not None else QRect(0, 0, 1920, 1080)
+
+
+_WA_TRANSLUCENT_BG = cast(Qt.WidgetAttribute, Qt.WidgetAttribute.WA_TranslucentBackground)
+_ROUND_CAP = cast(Qt.PenCapStyle, Qt.PenCapStyle.RoundCap)
+_ALIGN_CENTER_FLAG: int = cast(int, Qt.AlignmentFlag.AlignCenter)
+_ECHO_NORMAL = cast(QLineEdit.EchoMode, QLineEdit.EchoMode.Normal)
+_ECHO_PASSWORD = cast(QLineEdit.EchoMode, QLineEdit.EchoMode.Password)
+
+
+def _connect_signal(signal: Any, slot: Any) -> None:
+    """Connect a Qt built-in or bound signal in a type-checker-friendly way."""
+    cast(pyqtBoundSignal, signal).connect(slot)
 
 # Initialize pygame mixer for subtle UI audio cues
 try:
@@ -71,7 +119,7 @@ except Exception:
 class StarkSplashScreen(QWidget):
     """Full-screen anime-inspired futuristic ARC Reactor boot screen for JARVIS."""
 
-    finished = pyqtSignal()
+    finished = _qt_signal()
 
     def __init__(self, sound_system, service_status: Optional[dict] = None):
         super().__init__()
@@ -79,10 +127,14 @@ class StarkSplashScreen(QWidget):
         self.service_status = service_status or {}
         self.start_time = time.time()
 
-        self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.SplashScreen)
-        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.SplashScreen
+        )
+        self.setAttribute(_WA_TRANSLUCENT_BG)
 
-        screen = QApplication.primaryScreen().geometry()
+        screen = _primary_screen_geometry()
         self.setGeometry(screen)
 
         self.pulse = 0.0
@@ -90,6 +142,7 @@ class StarkSplashScreen(QWidget):
         self.opacity_val = 1.0
         self.boot_complete = False
         self._finishing = False
+        self._finished_emitted = False
         self.boot_texts = [
             "IGNITING ARC REACTOR CORE",
             "INITIALIZING VOICE & DOUBLE-CLAP",
@@ -151,12 +204,18 @@ class StarkSplashScreen(QWidget):
         self.update()
 
     def finish(self):
+        if getattr(self, "_finished_emitted", False):
+            return
+        self._finished_emitted = True
         if self.animation_timer.isActive():
             self.animation_timer.stop()
-        self.finished.emit()
+        # Hide and close the always-on-top splash before notifying listeners so
+        # subsequent windows/dialogs are never trapped beneath an invisible overlay.
+        self.hide()
         self.close()
+        QTimer.singleShot(0, self.finished.emit)
 
-    def paintEvent(self, event):
+    def paintEvent(self, a0):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, True)
 
@@ -200,7 +259,7 @@ class StarkSplashScreen(QWidget):
             painter.drawLine(QPointF(bx, by), QPointF(bx, by + blen * dy))
 
         # Converging anime energy particles
-        painter.setPen(Qt.NoPen)
+        painter.setPen(Qt.PenStyle.NoPen)
         for p in self.particles:
             px = cx + math.cos(p["angle"]) * p["dist"]
             py = cy + math.sin(p["angle"]) * p["dist"]
@@ -214,8 +273,8 @@ class StarkSplashScreen(QWidget):
             grad = QRadialGradient(cx, cy, glow_r)
             grad.setColorAt(0, QColor(56, 189, 248, int(130 * self.reactor_glow)))
             grad.setColorAt(0.45, QColor(14, 165, 233, int(55 * self.reactor_glow)))
-            grad.setColorAt(1, Qt.transparent)
-            painter.setPen(Qt.NoPen)
+            grad.setColorAt(1, Qt.GlobalColor.transparent)
+            painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QBrush(grad))
             painter.drawEllipse(QPointF(cx, cy), glow_r, glow_r)
 
@@ -227,26 +286,26 @@ class StarkSplashScreen(QWidget):
             (142, -30, 95, 1.2),
         ]):
             pen = QPen(QColor(56, 189, 248, max(60, 220 - i * 40)), width)
-            pen.setCapStyle(Qt.RoundCap)
+            pen.setCapStyle(_ROUND_CAP)
             painter.setPen(pen)
-            painter.setBrush(Qt.NoBrush)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
             start_angle = int((t * speed) % 360) * 16
             painter.drawArc(QRectF(cx - r, cy - r, r * 2, r * 2), start_angle, span * 16)
 
         # Luminous core
         core_r = 18 + 5 * self.pulse
-        painter.setPen(Qt.NoPen)
+        painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor(224, 242, 254, 245))
         painter.drawEllipse(QPointF(cx, cy), core_r, core_r)
 
         # Branding & boot status
         painter.setPen(QColor(241, 245, 249))
         painter.setFont(QFont("Helvetica Neue", 32, QFont.Bold))
-        painter.drawText(QRect(0, int(cy + 168), int(w), 44), Qt.AlignCenter, "J.A.R.V.I.S")
+        painter.drawText(QRect(0, int(cy + 168), int(w), 44), _ALIGN_CENTER_FLAG, "J.A.R.V.I.S")
 
         painter.setPen(QColor(56, 189, 248))
         painter.setFont(QFont("Helvetica Neue", 12, QFont.Medium))
-        painter.drawText(QRect(0, int(cy + 216), int(w), 26), Qt.AlignCenter, self.current_text)
+        painter.drawText(QRect(0, int(cy + 216), int(w), 26), _ALIGN_CENTER_FLAG, self.current_text)
 
         # Service status pills
         mic_ok = self.service_status.get("mic", True)
@@ -258,22 +317,22 @@ class StarkSplashScreen(QWidget):
         )
         painter.setPen(QColor(148, 163, 184))
         painter.setFont(QFont("Helvetica Neue", 10))
-        painter.drawText(QRect(0, int(cy + 252), int(w), 22), Qt.AlignCenter, status_line)
+        painter.drawText(QRect(0, int(cy + 252), int(w), 22), _ALIGN_CENTER_FLAG, status_line)
 
         painter.setPen(QColor(100, 116, 139))
         painter.setFont(QFont("Helvetica Neue", 10))
         painter.drawText(
             QRect(0, int(h) - 44, int(w), 24),
-            Qt.AlignCenter,
+            _ALIGN_CENTER_FLAG,
             f"© {datetime.now().year} Singh Industries • Engineered by Mr. Prabhnoor Singh (Click to skip)"
         )
 
-    def mousePressEvent(self, event):
+    def mousePressEvent(self, a0):
         if self.boot_complete:
             self.finish()
 
-    def keyPressEvent(self, event):
-        if event.key() in (Qt.Key_Escape, Qt.Key_Space, Qt.Key_Return):
+    def keyPressEvent(self, a0):
+        if a0 is not None and a0.key() in (Qt.Key.Key_Escape, Qt.Key.Key_Space, Qt.Key.Key_Return):
             self.finish()
 
 
@@ -316,14 +375,14 @@ class PermissionSetupDialog(QDialog):
 
         layout.addStretch()
         btn = QPushButton("CONTINUE TO JARVIS")
-        btn.clicked.connect(self.accept)
-        layout.addWidget(btn, alignment=Qt.AlignRight)
+        _connect_signal(btn.clicked, self.accept)
+        layout.addWidget(btn, alignment=Qt.AlignmentFlag.AlignRight)
 
 
 class StandbyScreen(QWidget):
     """Double-Clap Standby Activation Screen."""
 
-    activated = pyqtSignal(str)
+    activated = _qt_signal(str)
 
     def __init__(self, sound_system):
         super().__init__()
@@ -331,9 +390,9 @@ class StandbyScreen(QWidget):
         self.start_time = time.time()
         self.pulse = 0.0
 
-        self.setWindowFlags(Qt.FramelessWindowHint)
-        self.setAttribute(Qt.WA_TranslucentBackground)
-        screen = QApplication.primaryScreen().geometry()
+        self.setWindowFlags(Qt.WindowType.FramelessWindowHint)
+        self.setAttribute(_WA_TRANSLUCENT_BG)
+        screen = _primary_screen_geometry()
         self.setGeometry(screen)
 
         self.timer = QTimer(self)
@@ -341,7 +400,7 @@ class StandbyScreen(QWidget):
         self.timer.start(33)
 
         self.activate_btn = QPushButton("ACTIVATE MANUALLY", self)
-        self.activate_btn.setCursor(Qt.PointingHandCursor)
+        self.activate_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.activate_btn.setStyleSheet("""
             QPushButton {
                 background-color: rgba(14, 165, 233, 0.18);
@@ -358,7 +417,7 @@ class StandbyScreen(QWidget):
                 color: #F0F9FF;
             }
         """)
-        self.activate_btn.clicked.connect(lambda: self.trigger_activate("manual"))
+        _connect_signal(self.activate_btn.clicked, lambda: self.trigger_activate("manual"))
         self.activate_btn.setGeometry((screen.width() - 220) // 2, int(screen.height() * 0.78), 220, 40)
 
     def _tick(self):
@@ -371,7 +430,7 @@ class StandbyScreen(QWidget):
         self.activated.emit(source)
         self.close()
 
-    def paintEvent(self, event):
+    def paintEvent(self, a0):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, True)
         w, h = float(self.width()), float(self.height())
@@ -386,31 +445,31 @@ class StandbyScreen(QWidget):
         glow_r = 140 + 28 * self.pulse
         grad = QRadialGradient(cx, cy, glow_r)
         grad.setColorAt(0, QColor(56, 189, 248, int(85 + 45 * self.pulse)))
-        grad.setColorAt(1, Qt.transparent)
-        painter.setPen(Qt.NoPen)
+        grad.setColorAt(1, Qt.GlobalColor.transparent)
+        painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QBrush(grad))
         painter.drawEllipse(QPointF(cx, cy), glow_r, glow_r)
 
         pen = QPen(QColor(56, 189, 248, 175), 2.5)
-        pen.setCapStyle(Qt.RoundCap)
+        pen.setCapStyle(_ROUND_CAP)
         painter.setPen(pen)
-        painter.setBrush(Qt.NoBrush)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawArc(QRectF(cx - 64, cy - 64, 128, 128), int((t * 36) % 360) * 16, 240 * 16)
 
-        painter.setPen(Qt.NoPen)
+        painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor(186, 230, 253, int(190 + 50 * self.pulse)))
         painter.drawEllipse(QPointF(cx, cy), 18 + 4 * self.pulse, 18 + 4 * self.pulse)
 
         painter.setPen(QColor(226, 232, 240))
         painter.setFont(QFont("Helvetica Neue", 22, QFont.Bold))
-        painter.drawText(QRect(0, int(cy + 105), int(w), 34), Qt.AlignCenter, "JARVIS IS STANDBY")
+        painter.drawText(QRect(0, int(cy + 105), int(w), 34), _ALIGN_CENTER_FLAG, "JARVIS IS STANDBY")
 
         painter.setPen(QColor(56, 189, 248))
         painter.setFont(QFont("Helvetica Neue", 13, QFont.Medium))
-        painter.drawText(QRect(0, int(cy + 145), int(w), 28), Qt.AlignCenter, "CLAP TWICE TO ACTIVATE")
+        painter.drawText(QRect(0, int(cy + 145), int(w), 28), _ALIGN_CENTER_FLAG, "CLAP TWICE TO ACTIVATE")
 
-    def keyPressEvent(self, event):
-        if event.key() in (Qt.Key_Space, Qt.Key_Return):
+    def keyPressEvent(self, a0):
+        if a0 is not None and a0.key() in (Qt.Key.Key_Space, Qt.Key.Key_Return, Qt.Key.Key_Escape):
             self.trigger_activate("manual")
 
 
@@ -506,17 +565,18 @@ class IronManSoundSystem:
 class JarvisBackendIntegrator(QThread):
     """Synchronizes real backend states, VAD listening, double-clap activation, and conversation saving."""
 
-    state_changed = pyqtSignal(str)
-    command_received = pyqtSignal(str, str)       # (text, audio_path)
-    response_ready = pyqtSignal(str, str)         # (text, audio_path)
-    error_occurred = pyqtSignal(str)
-    hotword_detected = pyqtSignal()
-    double_clap_detected = pyqtSignal()
-    audio_level_changed = pyqtSignal(float)
-    tts_level_changed = pyqtSignal(float)
-    language_detected = pyqtSignal(str)
-    conversations_updated = pyqtSignal()
-    shutdown_requested = pyqtSignal()
+    state_changed = _qt_signal(str)
+    command_received = _qt_signal(str, str)       # (text, audio_path)
+    response_ready = _qt_signal(str, str)         # (text, audio_path)
+    error_occurred = _qt_signal(str)
+    hotword_detected = _qt_signal()
+    double_clap_detected = _qt_signal()
+    audio_level_changed = _qt_signal(float)
+    tts_level_changed = _qt_signal(float)
+    language_detected = _qt_signal(str)
+    conversations_updated = _qt_signal()
+    mute_state_changed = _qt_signal(bool)
+    shutdown_requested = _qt_signal()
 
     def __init__(self):
         super().__init__()
@@ -531,6 +591,8 @@ class JarvisBackendIntegrator(QThread):
         self.active_listening = False
         self._speaking_lock = threading.Lock()
         self._greeted = False
+        self._greeting_done = False
+        self._startup_wait_deadline = time.time() + 8.0
         self._clap_activated = False
         self.standby_mode = False
         logger.info("Backend Integrator initialized")
@@ -586,7 +648,7 @@ class JarvisBackendIntegrator(QThread):
             self.jarvis_instance.interrupt_speech()
         self.set_state("INTERRUPTED")
 
-    def _save_message(self, role: str, text: str, source: str = "text", audio_data=None, audio_path: str = None) -> str:
+    def _save_message(self, role: str, text: str, source: str = "text", audio_data=None, audio_path: Optional[str] = None) -> str:
         """Persist a message (+ optional audio) to ConversationManager and return saved audio_path."""
         cm = getattr(self.jarvis_instance, 'conversation_manager', None)
         if not cm:
@@ -619,23 +681,26 @@ class JarvisBackendIntegrator(QThread):
         self._greeted = True
 
         def _greet():
-            greeting = (
-                self.jarvis_instance.get_startup_greeting()
-                if hasattr(self.jarvis_instance, 'get_startup_greeting')
-                else "Hey! JARVIS is online. What's up?"
-            )
-            audio_target = self._next_assistant_audio_target()
-            if hasattr(self.jarvis_instance, 'speak'):
-                self.set_state("SPEAKING")
-                self.jarvis_instance.speak(greeting, save_audio_path=audio_target)
-            actual_audio = getattr(
-                getattr(self.jarvis_instance, 'enhanced_speech_manager', None),
-                'last_audio_path',
-                None,
-            )
-            self._save_message("assistant", greeting, source="voice", audio_path=actual_audio)
-            self.response_ready.emit(greeting, actual_audio or "")
-            self.set_state("ONLINE")
+            try:
+                greeting = (
+                    self.jarvis_instance.get_startup_greeting()
+                    if hasattr(self.jarvis_instance, 'get_startup_greeting')
+                    else "Hey! JARVIS is online. What's up?"
+                )
+                audio_target = self._next_assistant_audio_target()
+                if hasattr(self.jarvis_instance, 'speak'):
+                    self.set_state("SPEAKING")
+                    self.jarvis_instance.speak(greeting, save_audio_path=audio_target)
+                actual_audio = getattr(
+                    getattr(self.jarvis_instance, 'enhanced_speech_manager', None),
+                    'last_audio_path',
+                    None,
+                )
+                self._save_message("assistant", greeting, source="voice", audio_path=actual_audio)
+                self.response_ready.emit(greeting, actual_audio or "")
+                self.set_state("ONLINE")
+            finally:
+                self._greeting_done = True
 
         threading.Thread(target=_greet, daemon=True).start()
 
@@ -665,11 +730,14 @@ class JarvisBackendIntegrator(QThread):
         logger.info("👏 Double-clap activation detected!")
         self._greeted = True
         self.double_clap_detected.emit()
+        if not self.jarvis_instance:
+            return
         self.jarvis_instance.active_session = True
         greeting = "Yes, I'm here! What can I do for you?"
         audio_target = self._next_assistant_audio_target()
         self.set_state("SPEAKING")
-        self.jarvis_instance.speak(greeting, save_audio_path=audio_target)
+        if hasattr(self.jarvis_instance, 'speak'):
+            self.jarvis_instance.speak(greeting, save_audio_path=audio_target)
         actual_audio = getattr(
             getattr(self.jarvis_instance, 'enhanced_speech_manager', None),
             'last_audio_path',
@@ -689,6 +757,36 @@ class JarvisBackendIntegrator(QThread):
 
                 self.process_queued_commands_safe()
 
+                # Wait until startup greeting finishes so mic never records JARVIS's own greeting
+                if not self._greeting_done and (self._greeted or time.time() < self._startup_wait_deadline):
+                    time.sleep(0.05)
+                    continue
+
+                if (
+                    self.current_state in ("ONLINE", "INTERRUPTED")
+                    and not self.voice_active
+                    and getattr(self.jarvis_instance, 'recognizer', None) is not None
+                ):
+                    cfg = getattr(self.jarvis_instance, 'config', None)
+                    clap_enabled = bool(cfg.get('double_clap_enabled', True)) if cfg else True
+                    audio_eng = getattr(self.jarvis_instance, 'audio_engine', None)
+                    unmuted = False
+                    if clap_enabled and audio_eng and audio_eng.available:
+                        if audio_eng.detect_double_clap(timeout=0.55):
+                            unmuted = True
+                    if not unmuted and hasattr(self.jarvis_instance, 'listen_for_unmute'):
+                        if self.jarvis_instance.listen_for_unmute():
+                            unmuted = True
+                    if unmuted:
+                        self.voice_active = True
+                        self.jarvis_instance.voice_muted = False
+                        self.mute_state_changed.emit(True)
+                        self.set_state("SPEAKING")
+                        self.jarvis_instance.speak("Unmuted and listening, sir.", language="en")
+                        self.response_ready.emit("Unmuted and listening, sir.", "")
+                        self.set_state("ONLINE")
+                        continue
+
                 if (
                     self.current_state in ("ONLINE", "INTERRUPTED")
                     and self.voice_active
@@ -700,25 +798,29 @@ class JarvisBackendIntegrator(QThread):
                     audio_eng = getattr(self.jarvis_instance, 'audio_engine', None)
 
                     if not self.standby_mode and (continuous or getattr(self.jarvis_instance, 'active_session', False)):
-                        command = self.safe_listen(timeout=4.5)
+                        command = self.safe_listen(timeout=8.0)
                         if command and len(command.strip()) >= 2:
                             audio_data = getattr(self.jarvis_instance, 'last_audio_data', None)
                             saved_wav = self._save_message("user", command, source="voice", audio_data=audio_data)
                             self.command_received.emit(command, saved_wav)
                             self.process_command_safe(command)
                         else:
-                            if getattr(self.jarvis_instance, 'last_unclear_speech', False):
+                            if getattr(audio_eng, 'double_clap_detected_in_wait', False) if audio_eng else False:
+                                audio_eng.double_clap_detected_in_wait = False
+                                self.voice_active = False
+                                self.jarvis_instance.voice_muted = True
+                                self.jarvis_instance.interrupt_speech()
+                                self.mute_state_changed.emit(False)
+                                self.jarvis_instance.speak("Muted, sir.", language="en")
+                                self.response_ready.emit("Muted via double-clap. Double-clap or say 'unmute' anytime.", "")
+                            elif getattr(self.jarvis_instance, 'last_unclear_speech', False):
                                 self.jarvis_instance.last_unclear_speech = False
-                                repeat_msg = self.jarvis_instance.get_repeat_prompt()
-                                self.set_state("SPEAKING")
-                                self.jarvis_instance.speak(repeat_msg, language=getattr(self.jarvis_instance, 'last_user_language', 'en'))
-                                self.response_ready.emit(repeat_msg, "")
-                            elif clap_enabled and audio_eng and audio_eng.available:
-                                if audio_eng.detect_single_clap(timeout=0.35):
-                                    if self.jarvis_instance.handle_clap_shutdown_confirmation():
-                                        self.shutdown_requested.emit()
-                                        self.running = False
-                                        break
+                                meta = getattr(audio_eng, 'last_capture_meta', {}) if audio_eng else {}
+                                if float(meta.get('snr_db', 0.0)) >= 7.0 and float(meta.get('duration_s', 0.0)) >= 0.65:
+                                    repeat_msg = self.jarvis_instance.get_repeat_prompt()
+                                    self.set_state("SPEAKING")
+                                    self.jarvis_instance.speak(repeat_msg, language=getattr(self.jarvis_instance, 'last_user_language', 'en'))
+                                    self.response_ready.emit(repeat_msg, "")
                             if self.current_state != "ONLINE":
                                 self.set_state("ONLINE")
                     else:
@@ -793,6 +895,19 @@ class JarvisBackendIntegrator(QThread):
                     self._save_message("assistant", response, source="text")
                     self.response_ready.emit(response, "")
                     self.set_state("ONLINE")
+                    return
+
+                muted_now = getattr(self.jarvis_instance, 'voice_muted', False) is True
+                if self.voice_active == muted_now:
+                    self.voice_active = not muted_now
+                    self.mute_state_changed.emit(self.voice_active)
+
+                if getattr(self.jarvis_instance, 'shutdown_requested', False) is True:
+                    if response and not used_streaming and hasattr(self.jarvis_instance, 'speak'):
+                        self.jarvis_instance.speak(response)
+                    self.response_ready.emit(response or "Shutting down now, sir. Goodbye.", "")
+                    self.shutdown_requested.emit()
+                    self.running = False
                     return
 
                 actual_audio = ""
@@ -886,7 +1001,7 @@ class JarvisBackendIntegrator(QThread):
 class AICoreWidget(QWidget):
     """Futuristic Dynamic ARC Reactor with smooth state transitions & audio-reactive energy rings."""
 
-    clicked = pyqtSignal()
+    clicked = _qt_signal()
 
     STATE_PALETTES = {
         "INITIALIZING": (QColor(56, 189, 248), QColor(14, 165, 233), "INITIALIZING"),
@@ -915,7 +1030,7 @@ class AICoreWidget(QWidget):
         self.target_secondary = QColor(37, 99, 235)
         self.current_secondary = QColor(37, 99, 235)
         self.setMinimumSize(250, 250)
-        self.setCursor(Qt.PointingHandCursor)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
 
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._tick)
@@ -946,11 +1061,11 @@ class AICoreWidget(QWidget):
         self.current_secondary = self._lerp_color(self.current_secondary, self.target_secondary, 0.14)
         self.update()
 
-    def mousePressEvent(self, event):
+    def mousePressEvent(self, a0):
         self.clicked.emit()
-        super().mousePressEvent(event)
+        super().mousePressEvent(a0)
 
-    def paintEvent(self, event):
+    def paintEvent(self, a0):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, True)
 
@@ -969,8 +1084,8 @@ class AICoreWidget(QWidget):
         halo = QRadialGradient(cx, cy, halo_r)
         halo.setColorAt(0.0, QColor(primary.red(), primary.green(), primary.blue(), 75))
         halo.setColorAt(0.45, QColor(secondary.red(), secondary.green(), secondary.blue(), 26))
-        halo.setColorAt(1.0, Qt.transparent)
-        painter.setPen(Qt.NoPen)
+        halo.setColorAt(1.0, Qt.GlobalColor.transparent)
+        painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QBrush(halo))
         painter.drawEllipse(QPointF(cx, cy), halo_r, halo_r)
 
@@ -982,7 +1097,7 @@ class AICoreWidget(QWidget):
             x1, y1 = cx + math.cos(angle) * coil_r_in, cy + math.sin(angle) * coil_r_in
             x2, y2 = cx + math.cos(angle) * coil_r_out, cy + math.sin(angle) * coil_r_out
             pen = QPen(QColor(primary.red(), primary.green(), primary.blue(), 195), 3.0)
-            pen.setCapStyle(Qt.RoundCap)
+            pen.setCapStyle(_ROUND_CAP)
             painter.setPen(pen)
             painter.drawLine(QPointF(x1, y1), QPointF(x2, y2))
 
@@ -997,7 +1112,7 @@ class AICoreWidget(QWidget):
                 x1, y1 = cx + math.cos(angle) * ring_r, cy + math.sin(angle) * ring_r
                 x2, y2 = cx + math.cos(angle) * (ring_r + amp), cy + math.sin(angle) * (ring_r + amp)
                 pen = QPen(QColor(primary.red(), primary.green(), primary.blue(), 185), 2.0)
-                pen.setCapStyle(Qt.RoundCap)
+                pen.setCapStyle(_ROUND_CAP)
                 painter.setPen(pen)
                 painter.drawLine(QPointF(x1, y1), QPointF(x2, y2))
 
@@ -1011,9 +1126,9 @@ class AICoreWidget(QWidget):
 
         for r, rot, span, width_px, alpha in arc_specs:
             pen = QPen(QColor(secondary.red(), secondary.green(), secondary.blue(), alpha), width_px)
-            pen.setCapStyle(Qt.RoundCap)
+            pen.setCapStyle(_ROUND_CAP)
             painter.setPen(pen)
-            painter.setBrush(Qt.NoBrush)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
             rect = QRectF(cx - r, cy - r, r * 2.0, r * 2.0)
             painter.drawArc(rect, int(rot * 16), span * 16)
             painter.drawArc(rect, int((rot + 180) * 16), span * 16)
@@ -1038,11 +1153,110 @@ class AICoreWidget(QWidget):
             for k in range(3)
         ]
         painter.setPen(QPen(QColor(255, 255, 255, 130), 1.5))
-        painter.setBrush(Qt.NoBrush)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawPolygon(QPolygonF(pts))
 
 
 ArcReactorWidget = AICoreWidget
+
+
+class FloatingMiniReactorWidget(QWidget):
+    """Siri-style always-on-top top-left floating Arc Reactor shown when HUD is minimized."""
+
+    restore_requested = _qt_signal()
+
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("J.A.R.V.I.S Mini Reactor")
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+        )
+        self.setAttribute(_WA_TRANSLUCENT_BG)
+        self.setFixedSize(116, 126)
+        self._drag_offset = None
+        self._dragged = False
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(8, 6, 8, 6)
+        layout.setSpacing(2)
+
+        self.core = AICoreWidget()
+        self.core.setMinimumSize(84, 84)
+        self.core.setFixedSize(84, 84)
+        self.core.setToolTip("JARVIS Active — Click to open HUD")
+        _connect_signal(self.core.clicked, self._on_core_clicked)
+        layout.addWidget(self.core, alignment=Qt.AlignmentFlag.AlignCenter)
+
+        self.state_pill = QLabel("READY")
+        self.state_pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.state_pill.setStyleSheet("""
+            QLabel {
+                color: #38BDF8;
+                background: rgba(10, 15, 28, 220);
+                border: 1px solid rgba(56, 189, 248, 120);
+                border-radius: 9px;
+                padding: 2px 8px;
+                font-size: 9px;
+                font-weight: 700;
+                letter-spacing: 1px;
+            }
+        """)
+        layout.addWidget(self.state_pill, alignment=Qt.AlignmentFlag.AlignCenter)
+        self.dock_top_left()
+
+    def dock_top_left(self):
+        """Position the mini reactor at the top-left corner of the primary screen."""
+        screen = _primary_screen_geometry()
+        self.move(screen.left() + 18, screen.top() + 18)
+
+    def set_state(self, state: str):
+        self.core.set_state(state)
+        p, _, label = AICoreWidget.STATE_PALETTES.get(
+            (state or "ONLINE").upper(),
+            AICoreWidget.STATE_PALETTES["ONLINE"],
+        )
+        self.state_pill.setText(label)
+        self.state_pill.setStyleSheet(f"""
+            QLabel {{
+                color: rgb({p.red()}, {p.green()}, {p.blue()});
+                background: rgba(10, 15, 28, 225);
+                border: 1px solid rgba({p.red()}, {p.green()}, {p.blue()}, 145);
+                border-radius: 9px;
+                padding: 2px 8px;
+                font-size: 9px;
+                font-weight: 700;
+                letter-spacing: 1px;
+            }}
+        """)
+
+    def set_audio_level(self, level: float):
+        self.core.set_audio_level(level)
+
+    def _on_core_clicked(self):
+        if not self._dragged:
+            self.restore_requested.emit()
+
+    def mousePressEvent(self, a0):
+        if a0 is not None and a0.button() == Qt.MouseButton.LeftButton:
+            self._drag_offset = a0.globalPos() - self.frameGeometry().topLeft()
+            self._dragged = False
+            a0.accept()
+
+    def mouseMoveEvent(self, a0):
+        if a0 is not None and (a0.buttons() & Qt.MouseButton.LeftButton) and self._drag_offset is not None:
+            self._dragged = True
+            self.move(a0.globalPos() - self._drag_offset)
+            a0.accept()
+
+    def mouseReleaseEvent(self, a0):
+        if a0 is not None and a0.button() == Qt.MouseButton.LeftButton:
+            if not self._dragged:
+                self.restore_requested.emit()
+            self._drag_offset = None
+            self._dragged = False
+            a0.accept()
 
 
 # ============================================================================
@@ -1051,9 +1265,9 @@ ArcReactorWidget = AICoreWidget
 class ConversationItemWidget(QFrame):
     """Expandable sidebar item showing headline, timestamp, audio badge, preview, and actions."""
 
-    open_requested = pyqtSignal(str)
-    rename_requested = pyqtSignal(str)
-    delete_requested = pyqtSignal(str)
+    open_requested = _qt_signal(str)
+    rename_requested = _qt_signal(str)
+    delete_requested = _qt_signal(str)
 
     def __init__(self, conv: dict, is_active: bool = False):
         super().__init__()
@@ -1080,7 +1294,7 @@ class ConversationItemWidget(QFrame):
         self.expand_btn = QPushButton("▸")
         self.expand_btn.setFixedSize(20, 20)
         self.expand_btn.setStyleSheet("background: transparent; color: #94A3B8; border: none; font-size: 11px;")
-        self.expand_btn.clicked.connect(self.toggle_expand)
+        _connect_signal(self.expand_btn.clicked, self.toggle_expand)
 
         headline = conv.get("headline", "New Conversation")
         self.title_btn = QPushButton(headline[:28] + ("..." if len(headline) > 28 else ""))
@@ -1095,7 +1309,7 @@ class ConversationItemWidget(QFrame):
             }
             QPushButton:hover { color: #38BDF8; }
         """)
-        self.title_btn.clicked.connect(lambda: self.open_requested.emit(self.conv_id))
+        _connect_signal(self.title_btn.clicked, lambda: self.open_requested.emit(self.conv_id))
 
         top_row.addWidget(self.expand_btn)
         top_row.addWidget(self.title_btn, 1)
@@ -1143,7 +1357,7 @@ class ConversationItemWidget(QFrame):
                 }}
                 QPushButton:hover {{ background: rgba(56, 189, 248, 60); color: #FFFFFF; }}
             """)
-            b.clicked.connect(lambda _=False, s=sig: s.emit(self.conv_id))
+            _connect_signal(b.clicked, lambda _=False, s=sig: s.emit(self.conv_id))
             btn_row.addWidget(b)
         d_layout.addLayout(btn_row)
         layout.addWidget(self.details_box)
@@ -1165,7 +1379,7 @@ class SettingsDialog(QDialog):
         self.jarvis_core = jarvis_core
         self.setWindowTitle("JARVIS Settings")
         self.setModal(True)
-        self.setFixedWidth(400)
+        self.setFixedWidth(480)
         self.setStyleSheet("""
             QDialog {
                 background-color: #0B1120;
@@ -1174,6 +1388,13 @@ class SettingsDialog(QDialog):
                 border-radius: 12px;
             }
             QLabel { color: #CBD5E1; font-size: 13px; }
+            QLineEdit {
+                background-color: #131C31;
+                color: #F8FAFC;
+                border: 1px solid rgba(148, 163, 184, 60);
+                border-radius: 6px;
+                padding: 6px 10px;
+            }
             QComboBox {
                 background-color: #131C31;
                 color: #F8FAFC;
@@ -1193,10 +1414,67 @@ class SettingsDialog(QDialog):
         """)
 
         layout = QFormLayout(self)
-        layout.setSpacing(14)
+        layout.setSpacing(12)
         layout.setContentsMargins(22, 22, 22, 22)
 
         cfg = getattr(jarvis_core, 'config', None)
+        ai_iface = getattr(jarvis_core, 'ai', None)
+
+        # OpenRouter API Key & Model configuration
+        existing_key = (
+            (getattr(ai_iface, 'api_key', '') if ai_iface else '')
+            or (cfg.get('api_key', '') if cfg else '')
+            or os.environ.get('OPENROUTER_API_KEY', '')
+        ).strip()
+        key_row = QHBoxLayout()
+        self.api_key_input = QLineEdit()
+        self.api_key_input.setEchoMode(_ECHO_PASSWORD)
+        self.api_key_input.setPlaceholderText("sk-or-v1-... (paste OpenRouter API key)")
+        if existing_key:
+            self.api_key_input.setText(existing_key)
+        self._toggle_key_btn = QPushButton("Show")
+        self._toggle_key_btn.setFixedWidth(64)
+        _connect_signal(self._toggle_key_btn.clicked, self._toggle_key_visibility)
+        key_row.addWidget(self.api_key_input, 1)
+        key_row.addWidget(self._toggle_key_btn)
+        layout.addRow("OpenRouter Key:", key_row)
+
+        self.model_combo = QComboBox()
+        self.model_combo.setEditable(True)
+        models = [
+            "openai/gpt-4o-mini",
+            "openrouter/free",
+            "google/gemma-4-26b-a4b-it:free",
+            "nvidia/nemotron-3.5-lightning:free",
+            "meta-llama/llama-3.3-70b-instruct",
+            "qwen/qwen3.8-flash",
+        ]
+        cur_model = (getattr(ai_iface, 'model', '') if ai_iface else '') or (cfg.get('model', 'openai/gpt-4o-mini') if cfg else 'openai/gpt-4o-mini')
+        if cur_model and cur_model not in models:
+            models.insert(0, cur_model)
+        self.model_combo.addItems(models)
+        if cur_model:
+            self.model_combo.setCurrentText(cur_model)
+        layout.addRow("OpenRouter Model:", self.model_combo)
+
+        test_row = QHBoxLayout()
+        self.test_ai_btn = QPushButton("Test OpenRouter")
+        _connect_signal(self.test_ai_btn.clicked, self._test_openrouter_key)
+        self.ai_test_status = QLabel("Connected" if existing_key else "Key needed for cloud AI")
+        self.ai_test_status.setStyleSheet("color: #34D399; font-size: 11px;" if existing_key else "color: #FBBF24; font-size: 11px;")
+        test_row.addWidget(self.test_ai_btn)
+        test_row.addWidget(self.ai_test_status, 1)
+        layout.addRow("API Status:", test_row)
+
+        self.llm_mode_combo = QComboBox()
+        self.llm_mode_combo.addItems(["auto", "offline", "online"])
+        if cfg:
+            self.llm_mode_combo.setCurrentText(cfg.get("llm_mode", "auto"))
+        layout.addRow("AI Mode (Auto/Offline):", self.llm_mode_combo)
+
+        self.ollama_model_input = QLineEdit()
+        self.ollama_model_input.setText(cfg.get("ollama_model", "jarvis-mark1") if cfg else "jarvis-mark1")
+        layout.addRow("Local Ollama Model:", self.ollama_model_input)
 
         self.lang_combo = QComboBox()
         self.lang_combo.addItems(["auto", "en", "hi", "hinglish", "pa"])
@@ -1210,7 +1488,12 @@ class SettingsDialog(QDialog):
             voices = jarvis_core.enhanced_speech_manager.get_available_voices() or voices
         self.voice_combo.addItems(voices)
         if cfg:
-            self.voice_combo.setCurrentText(cfg.get("tts_voice", voices[0]))
+            cur_voice = cfg.get("tts_voice", voices[0])
+            idx = self.voice_combo.findText(cur_voice)
+            if idx >= 0:
+                self.voice_combo.setCurrentIndex(idx)
+            elif voices:
+                self.voice_combo.setCurrentIndex(0)
         layout.addRow("Male / Primary Voice:", self.voice_combo)
 
         self.continuous_cb = QCheckBox("Continuous voice conversation")
@@ -1232,9 +1515,26 @@ class SettingsDialog(QDialog):
         layout.addRow("Clap Sensitivity:", self.clap_sens_combo)
 
         buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
+        _connect_signal(buttons.accepted, self.accept)
+        _connect_signal(buttons.rejected, self.reject)
         layout.addRow(buttons)
+
+    def _toggle_key_visibility(self):
+        showing = self.api_key_input.echoMode() == _ECHO_NORMAL
+        self.api_key_input.setEchoMode(_ECHO_PASSWORD if showing else _ECHO_NORMAL)
+        self._toggle_key_btn.setText("Show" if showing else "Hide")
+
+    def _test_openrouter_key(self):
+        key = self.api_key_input.text().strip()
+        ai_iface = getattr(self.jarvis_core, 'ai', None) if self.jarvis_core else None
+        if ai_iface and hasattr(ai_iface, 'verify_api_key'):
+            ok, msg = ai_iface.verify_api_key(key)
+        else:
+            ok, msg = bool(key), ("Key entered." if key else "No key provided.")
+        self.ai_test_status.setText(msg)
+        self.ai_test_status.setStyleSheet(
+            "color: #34D399; font-size: 11px;" if ok else "color: #F87171; font-size: 11px;"
+        )
 
     def apply(self):
         if not self.jarvis_core or not hasattr(self.jarvis_core, 'config'):
@@ -1249,6 +1549,23 @@ class SettingsDialog(QDialog):
         voice = self.voice_combo.currentText()
         if hasattr(self.jarvis_core, 'enhanced_speech_manager'):
             self.jarvis_core.enhanced_speech_manager.set_voice(voice)
+        new_key = self.api_key_input.text().strip()
+        selected_model = self.model_combo.currentText().strip() or "openai/gpt-4o-mini"
+        ai_iface = getattr(self.jarvis_core, 'ai', None)
+        if ai_iface and hasattr(ai_iface, 'set_api_key'):
+            ai_iface.set_api_key(new_key, model=selected_model)
+        else:
+            cfg.set("model", selected_model)
+        cfg.set("llm_mode", self.llm_mode_combo.currentText())
+        ollama_model_name = self.ollama_model_input.text().strip() or "jarvis-mark1"
+        cfg.set("ollama_model", ollama_model_name)
+        if ai_iface:
+            ai_iface.ollama_model = ollama_model_name
+        save_env_var("OPENROUTER_API_KEY", new_key)
+        services = getattr(self.jarvis_core, 'services_ready', None)
+        if isinstance(services, dict):
+            ollama_ok = bool(ai_iface and hasattr(ai_iface, 'is_ollama_available') and ai_iface.is_ollama_available())
+            services['ai'] = bool(new_key) or ollama_ok
 
 
 # ============================================================================
@@ -1264,21 +1581,24 @@ class IronManHUD(QMainWindow):
         self.voice_active = True
         self.sidebar_visible = True
         self.last_state_change_time = time.time()
+        self.mini_reactor = FloatingMiniReactorWidget()
+        _connect_signal(self.mini_reactor.restore_requested, self.restore_from_mini)
 
         self.setup_hud_window()
         self.init_hud_components()
         self.connect_signals()
         self.start_monitoring()
         self.refresh_conversation_sidebar()
+        self._refresh_connection_label()
 
         logger.info("Premium AI OS HUD initialized")
 
     def setup_hud_window(self):
         self.setWindowTitle("J.A.R.V.I.S — AI OS")
-        self.setWindowFlags(Qt.FramelessWindowHint)
-        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setWindowFlags(Qt.WindowType.FramelessWindowHint)
+        self.setAttribute(_WA_TRANSLUCENT_BG)
 
-        screen = QApplication.primaryScreen().geometry()
+        screen = _primary_screen_geometry()
         w = min(1320, int(screen.width() * 0.88))
         h = min(800, int(screen.height() * 0.86))
         self.setGeometry(
@@ -1335,7 +1655,7 @@ class IronManHUD(QMainWindow):
             }
             QPushButton:hover { background: rgba(56, 189, 248, 60); color: #FFFFFF; }
         """)
-        self.sidebar_btn.clicked.connect(self.toggle_sidebar)
+        _connect_signal(self.sidebar_btn.clicked, self.toggle_sidebar)
 
         brand = QLabel("J.A.R.V.I.S")
         brand.setStyleSheet("color: #F8FAFC; font-size: 14px; font-weight: 700; letter-spacing: 3px; background: transparent; border: none;")
@@ -1386,7 +1706,13 @@ class IronManHUD(QMainWindow):
         settings_btn.setToolTip("Settings")
         settings_btn.setFixedSize(30, 30)
         settings_btn.setStyleSheet(self.sidebar_btn.styleSheet())
-        settings_btn.clicked.connect(self.open_settings)
+        _connect_signal(settings_btn.clicked, self.open_settings)
+
+        self.mini_btn = QPushButton("—")
+        self.mini_btn.setToolTip("Minimize to Top-Left Mini Reactor")
+        self.mini_btn.setFixedSize(30, 30)
+        self.mini_btn.setStyleSheet(self.sidebar_btn.styleSheet())
+        _connect_signal(self.mini_btn.clicked, self.minimize_to_mini)
 
         close_btn = QPushButton("✕")
         close_btn.setToolTip("Close JARVIS")
@@ -1402,7 +1728,7 @@ class IronManHUD(QMainWindow):
             }
             QPushButton:hover { background: rgba(244, 63, 94, 180); color: #FFFFFF; }
         """)
-        close_btn.clicked.connect(self.close)
+        _connect_signal(close_btn.clicked, self.close)
 
         layout.addWidget(self.sidebar_btn)
         layout.addWidget(brand)
@@ -1416,6 +1742,7 @@ class IronManHUD(QMainWindow):
         layout.addWidget(self.time_label)
         layout.addWidget(self.date_label)
         layout.addWidget(settings_btn)
+        layout.addWidget(self.mini_btn)
         layout.addWidget(close_btn)
 
         self.main_layout.addWidget(self.status_bar)
@@ -1463,7 +1790,7 @@ class IronManHUD(QMainWindow):
             }
             QPushButton:hover { background: rgba(56, 189, 248, 90); color: #FFFFFF; }
         """)
-        new_btn.clicked.connect(self.create_new_conversation)
+        _connect_signal(new_btn.clicked, self.create_new_conversation)
         sb_header.addWidget(sb_title)
         sb_header.addStretch()
         sb_header.addWidget(new_btn)
@@ -1481,7 +1808,7 @@ class IronManHUD(QMainWindow):
                 font-size: 11px;
             }
         """)
-        self.search_input.textChanged.connect(self.refresh_conversation_sidebar)
+        _connect_signal(self.search_input.textChanged, self.refresh_conversation_sidebar)
         sb_layout.addWidget(self.search_input)
 
         self.conv_scroll = QScrollArea()
@@ -1514,23 +1841,23 @@ class IronManHUD(QMainWindow):
         core_layout.addStretch(1)
         self.arc_reactor = AICoreWidget()
         self.arc_reactor.clicked.connect(self.on_core_clicked)
-        core_layout.addWidget(self.arc_reactor, 0, Qt.AlignCenter)
+        core_layout.addWidget(self.arc_reactor, 0, Qt.AlignmentFlag.AlignCenter)
 
         self.core_state_title = QLabel("ONLINE")
-        self.core_state_title.setAlignment(Qt.AlignCenter)
+        self.core_state_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.core_state_title.setStyleSheet(
             "color: #F8FAFC; font-size: 16px; font-weight: 600; letter-spacing: 2px; background: transparent; border: none;"
         )
         core_layout.addWidget(self.core_state_title)
 
         self.core_subtitle = QLabel("Double-clap or speak naturally")
-        self.core_subtitle.setAlignment(Qt.AlignCenter)
+        self.core_subtitle.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.core_subtitle.setStyleSheet("color: #64748B; font-size: 11px; background: transparent; border: none;")
         core_layout.addWidget(self.core_subtitle)
         core_layout.addStretch(1)
 
         self.connection_label = QLabel("AI: Connected • Audio: Ready")
-        self.connection_label.setAlignment(Qt.AlignCenter)
+        self.connection_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.connection_label.setStyleSheet("color: #94A3B8; font-size: 11px; background: transparent; border: none;")
         core_layout.addWidget(self.connection_label)
 
@@ -1553,7 +1880,7 @@ class IronManHUD(QMainWindow):
 
         self.chat_display = QTextBrowser()
         self.chat_display.setOpenLinks(False)
-        self.chat_display.anchorClicked.connect(self._on_transcript_link_clicked)
+        _connect_signal(self.chat_display.anchorClicked, self._on_transcript_link_clicked)
         self.chat_display.setStyleSheet("""
             QTextBrowser {
                 background: transparent;
@@ -1590,7 +1917,7 @@ class IronManHUD(QMainWindow):
         self.voice_btn.setCheckable(True)
         self.voice_btn.setChecked(True)
         self._style_voice_btn(True)
-        self.voice_btn.clicked.connect(self.toggle_voice)
+        _connect_signal(self.voice_btn.clicked, self.toggle_voice)
         layout.addWidget(self.voice_btn)
 
         self.command_input = QLineEdit()
@@ -1606,7 +1933,7 @@ class IronManHUD(QMainWindow):
             }
             QLineEdit:focus { border: 1px solid rgba(56, 189, 248, 150); }
         """)
-        self.command_input.returnPressed.connect(self.send_command)
+        _connect_signal(self.command_input.returnPressed, self.send_command)
         layout.addWidget(self.command_input, 1)
 
         self.interrupt_btn = QPushButton("Stop")
@@ -1623,7 +1950,7 @@ class IronManHUD(QMainWindow):
             }
             QPushButton:hover { background: rgba(251, 146, 60, 120); color: #FFFFFF; }
         """)
-        self.interrupt_btn.clicked.connect(self.interrupt_jarvis)
+        _connect_signal(self.interrupt_btn.clicked, self.interrupt_jarvis)
         layout.addWidget(self.interrupt_btn)
 
         send_btn = QPushButton("Send")
@@ -1641,7 +1968,7 @@ class IronManHUD(QMainWindow):
                 background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #0EA5E9, stop:1 #6366F1);
             }
         """)
-        send_btn.clicked.connect(self.send_command)
+        _connect_signal(send_btn.clicked, self.send_command)
         layout.addWidget(send_btn)
 
         self.main_layout.addWidget(dock)
@@ -1685,6 +2012,7 @@ class IronManHUD(QMainWindow):
         self.backend.tts_level_changed.connect(self.handle_audio_level)
         self.backend.language_detected.connect(self.handle_language_detected)
         self.backend.conversations_updated.connect(self.refresh_conversation_sidebar)
+        self.backend.mute_state_changed.connect(self.set_voice_active)
 
     def toggle_sidebar(self):
         self.sidebar_visible = not self.sidebar_visible
@@ -1698,8 +2026,10 @@ class IronManHUD(QMainWindow):
 
         while self.conv_list_layout.count() > 1:
             item = self.conv_list_layout.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
+            if item is not None:
+                widget = item.widget()
+                if widget is not None:
+                    widget.deleteLater()
 
         query = self.search_input.text() if hasattr(self, 'search_input') else ""
         convs = cm.list_conversations(query)
@@ -1772,18 +2102,55 @@ class IronManHUD(QMainWindow):
         if raw.startswith("playaudio://"):
             path = raw[len("playaudio://"):]
             if path and Path(path).exists():
-                threading.Thread(
-                    target=lambda: subprocess.run(
-                        ['afplay', path] if sys.platform == 'darwin' else ['mpv', '--no-video', path],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                    ),
-                    daemon=True,
-                ).start()
+                def _play():
+                    try:
+                        if sys.platform == 'darwin':
+                            subprocess.run(['afplay', path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                        elif sys.platform.startswith('win'):
+                            if SOUND_ENABLED:
+                                pygame.mixer.music.load(path)
+                                pygame.mixer.music.play()
+                            elif path.lower().endswith('.wav'):
+                                import winsound
+                                winsound.PlaySound(path, winsound.SND_FILENAME)
+                        else:
+                            subprocess.run(['mpv', '--no-video', path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    except Exception as exc:
+                        logger.debug(f"Transcript audio play error: {exc}")
+
+                threading.Thread(target=_play, daemon=True).start()
 
     def handle_audio_level(self, level: float):
         if hasattr(self, 'arc_reactor'):
             self.arc_reactor.set_audio_level(level)
+        if hasattr(self, 'mini_reactor'):
+            self.mini_reactor.set_audio_level(level)
+
+    def minimize_to_mini(self):
+        """Minimize main HUD and show the Siri-style top-left floating Arc Reactor."""
+        if hasattr(self, 'mini_reactor'):
+            self.mini_reactor.dock_top_left()
+            self.mini_reactor.show()
+            self.mini_reactor.raise_()
+        self.showMinimized()
+
+    def restore_from_mini(self):
+        """Hide top-left mini reactor and restore main HUD."""
+        if hasattr(self, 'mini_reactor'):
+            self.mini_reactor.hide()
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def changeEvent(self, a0):
+        if a0 is not None and a0.type() == QEvent.Type.WindowStateChange and hasattr(self, 'mini_reactor'):
+            if self.isMinimized():
+                self.mini_reactor.dock_top_left()
+                self.mini_reactor.show()
+                self.mini_reactor.raise_()
+            else:
+                self.mini_reactor.hide()
+        super().changeEvent(a0)
 
     def handle_language_detected(self, lang: str):
         label_map = {"en": "ENGLISH", "hi": "HINDI", "hinglish": "HINGLISH", "pa": "PUNJABI", "auto": "AUTO"}
@@ -1799,6 +2166,17 @@ class IronManHUD(QMainWindow):
         if hasattr(self.backend, 'interrupt'):
             self.backend.interrupt()
 
+    def _refresh_connection_label(self):
+        if not hasattr(self, 'connection_label'):
+            return
+        jarvis_core = getattr(self.backend, 'jarvis_instance', None)
+        ai_iface = getattr(jarvis_core, 'ai', None) if jarvis_core else None
+        has_key = bool((getattr(ai_iface, 'api_key', '') or '').strip())
+        mic_ok = bool(jarvis_core and getattr(jarvis_core, 'recognizer', None) is not None)
+        ai_txt = "AI: OpenRouter Ready" if has_key else "AI: Offline/Wiki (Set Key in ⚙)"
+        aud_txt = "Audio: Ready" if mic_ok else "Audio: Text Mode"
+        self.connection_label.setText(f"{ai_txt} • {aud_txt}")
+
     def open_settings(self):
         jarvis_core = getattr(self.backend, 'jarvis_instance', None)
         dlg = SettingsDialog(jarvis_core, self)
@@ -1806,7 +2184,8 @@ class IronManHUD(QMainWindow):
             dlg.apply()
             clap_on = jarvis_core.config.get("double_clap_enabled", True) if jarvis_core else True
             self.clap_badge.setText("CLAP: ON" if clap_on else "CLAP: OFF")
-            self.add_chat_message("SYSTEM", "Preferences updated.", "#38BDF8")
+            self._refresh_connection_label()
+            self.add_chat_message("SYSTEM", "Preferences & OpenRouter settings updated.", "#38BDF8")
 
     def handle_state_change(self, state):
         self.last_state_change_time = time.time()
@@ -1844,9 +2223,8 @@ class IronManHUD(QMainWindow):
 
         if hasattr(self, 'arc_reactor'):
             self.arc_reactor.set_state(state)
-
-        if state in ("ONLINE", "IDLE") and self.command_input.text():
-            self.command_input.clear()
+        if hasattr(self, 'mini_reactor'):
+            self.mini_reactor.set_state(state)
 
     def _format_chat_text(self, text):
         return html.escape(str(text)).replace('\n', '<br>')
@@ -1909,10 +2287,13 @@ class IronManHUD(QMainWindow):
         self.handle_voice_command(command, "")
         self.backend.send_command(command)
 
-    def toggle_voice(self):
-        self.voice_active = not self.voice_active
+    def set_voice_active(self, active: bool):
+        self.voice_active = bool(active)
         if hasattr(self.backend, 'voice_active'):
             self.backend.voice_active = self.voice_active
+        core = getattr(self.backend, 'jarvis_instance', None)
+        if core is not None:
+            core.voice_muted = not self.voice_active
         if hasattr(self, 'voice_btn'):
             self.voice_btn.setChecked(self.voice_active)
             self._style_voice_btn(self.voice_active)
@@ -1923,6 +2304,9 @@ class IronManHUD(QMainWindow):
         else:
             self.mic_status_label.setText("MIC: MUTED")
             self.mic_status_label.setStyleSheet("color: #FDA4AF; font-size: 11px; background: transparent; border: none;")
+
+    def toggle_voice(self):
+        self.set_voice_active(not self.voice_active)
 
     def update_time(self):
         now = datetime.now()
@@ -1944,8 +2328,13 @@ class IronManHUD(QMainWindow):
 
             core = getattr(self.backend, 'jarvis_instance', None)
             if core:
-                mic_ok = getattr(core, 'mic', None) is not None
+                mic_ok = (getattr(core, 'mic', None) is not None) or bool(
+                    getattr(getattr(core, 'audio_engine', None), 'available', False)
+                )
+                ai_iface = getattr(core, 'ai', None)
                 ai_ok = bool(core.config.get('api_key')) if hasattr(core, 'config') else False
+                if not ai_ok and ai_iface and hasattr(ai_iface, 'is_ollama_available'):
+                    ai_ok = ai_iface.is_ollama_available()
                 self.connection_label.setText(
                     f"AI: {'Connected' if ai_ok else 'Offline'} • Mic: {'Active' if mic_ok else 'Text Mode'}"
                 )
@@ -1957,7 +2346,8 @@ class IronManHUD(QMainWindow):
 
     def scroll_chat(self):
         sb = self.chat_display.verticalScrollBar()
-        sb.setValue(sb.maximum())
+        if sb is not None:
+            sb.setValue(sb.maximum())
 
     def add_chat_message(self, sender, message, color):
         timestamp = datetime.now().strftime("%H:%M")
@@ -1972,28 +2362,32 @@ class IronManHUD(QMainWindow):
         """
         self._append_html_to_chat(markup)
 
-    def mousePressEvent(self, event):
-        if event.button() == Qt.LeftButton and event.pos().y() < 60:
-            self._drag_pos = event.globalPos() - self.frameGeometry().topLeft()
-            event.accept()
+    def mousePressEvent(self, a0):
+        if a0 is not None and a0.button() == Qt.MouseButton.LeftButton and a0.pos().y() < 60:
+            self._drag_pos = a0.globalPos() - self.frameGeometry().topLeft()
+            a0.accept()
 
-    def mouseMoveEvent(self, event):
-        if event.buttons() == Qt.LeftButton and hasattr(self, '_drag_pos'):
-            self.move(event.globalPos() - self._drag_pos)
-            event.accept()
+    def mouseMoveEvent(self, a0):
+        if a0 is not None and a0.buttons() == Qt.MouseButton.LeftButton and hasattr(self, '_drag_pos'):
+            self.move(a0.globalPos() - self._drag_pos)
+            a0.accept()
 
-    def closeEvent(self, event):
+    def closeEvent(self, a0):
         if getattr(self, '_hud_closed', False):
-            event.accept()
+            if a0 is not None:
+                a0.accept()
             return
         self._hud_closed = True
         logger.info("Shutting down JARVIS HUD")
+        if hasattr(self, 'mini_reactor'):
+            self.mini_reactor.close()
         for timer_attr in ('time_timer', 'monitor_timer'):
             timer = getattr(self, timer_attr, None)
             if timer:
                 timer.stop()
         self.backend.stop()
-        event.accept()
+        if a0 is not None:
+            a0.accept()
 
 
 # ============================================================================
@@ -2015,7 +2409,7 @@ class JarvisUltimateApp:
 
         services = getattr(self.jarvis_core, 'services_ready', {})
         cfg = getattr(self.jarvis_core, 'config', None)
-        if cfg and cfg.get('standby_on_launch', True) and cfg.get('double_clap_enabled', True) and services.get('mic', False):
+        if cfg and cfg.get('standby_on_launch', False) and cfg.get('double_clap_enabled', True) and services.get('mic', False):
             self.backend_integrator.standby_mode = True
         self.backend_integrator.shutdown_requested.connect(self.app.quit)
         self.splash_screen = StarkSplashScreen(self.sound_system, service_status=services)
@@ -2025,23 +2419,30 @@ class JarvisUltimateApp:
     def _after_splash(self):
         cfg = getattr(self.jarvis_core, 'config', None)
         mic_ready = getattr(self.jarvis_core, 'services_ready', {}).get('mic', False)
-        if cfg and not cfg.get('permissions_checked', False):
-            dlg = PermissionSetupDialog(mic_available=mic_ready)
-            dlg.exec_()
+        first_run = bool(cfg and not cfg.get('permissions_checked', False))
+        if cfg and first_run:
             cfg.set('permissions_checked', True)
 
         clap_enabled = bool(cfg.get('double_clap_enabled', True)) if cfg else True
-        standby_on_launch = bool(cfg.get('standby_on_launch', True)) if cfg else True
+        standby_on_launch = bool(cfg.get('standby_on_launch', False)) if cfg else False
         if standby_on_launch and clap_enabled and mic_ready:
             self.backend_integrator.standby_mode = True
             self.standby_screen = StandbyScreen(self.sound_system)
             self.backend_integrator.double_clap_detected.connect(
                 lambda: self.standby_screen.trigger_activate("clap") if hasattr(self, 'standby_screen') and self.standby_screen.isVisible() else None
             )
+            self.backend_integrator.hotword_detected.connect(
+                lambda: self.standby_screen.trigger_activate("hotword") if hasattr(self, 'standby_screen') and self.standby_screen.isVisible() else None
+            )
             self.standby_screen.activated.connect(self._activate_from_standby)
             self.standby_screen.show()
+            self.standby_screen.raise_()
+            self.standby_screen.activateWindow()
         else:
             self.start_hud()
+            if first_run and hasattr(self, 'hud') and self.hud is not None:
+                mic_msg = "Microphone ready (voice + double-clap armed)." if mic_ready else "Microphone unavailable — text mode active."
+                self.hud.add_chat_message("SYSTEM", f"Permissions initialized: {mic_msg} Desktop automation active.", "#38BDF8")
 
     def _activate_from_standby(self, source: str):
         self.backend_integrator.standby_mode = False
@@ -2052,11 +2453,13 @@ class JarvisUltimateApp:
             return
         self.hud = IronManHUD(self.backend_integrator, self.sound_system)
         self.hud.show()
+        self.hud.raise_()
+        self.hud.activateWindow()
 
         if SOUND_ENABLED:
             self.sound_system.play_sound("hud_activate", volume=0.45)
 
-        QTimer.singleShot(250, self.backend_integrator.emit_startup_greeting)
+        QTimer.singleShot(40, self.backend_integrator.emit_startup_greeting)
 
     def run(self):
         self.splash_screen.show()
@@ -2080,6 +2483,18 @@ class JarvisUltimateApp:
 # ============================================================================
 def main() -> int:
     """Launch JARVIS Ultimate GUI application."""
+    if (
+        sys.platform.startswith("win")
+        and os.environ.get("QT_QPA_PLATFORM", "").strip().lower() == "offscreen"
+        and "unittest" not in sys.modules
+        and "pytest" not in sys.modules
+    ):
+        os.environ["QT_QPA_PLATFORM"] = "windows"
+        try:
+            import ctypes
+            ctypes.windll.kernel32.SetEnvironmentVariableW("QT_QPA_PLATFORM", "windows")
+        except Exception:
+            pass
     print(f"\n⚡ J.A.R.V.I.S AI OS — Singh Industries ({datetime.now().year})\n")
     try:
         jarvis_app = JarvisUltimateApp()

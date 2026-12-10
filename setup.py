@@ -12,12 +12,12 @@ with open("requirements.txt", "r", encoding="utf-8") as fh:
 
 setup(
     name="jarvis-ultimate-edition",
-    version="2.0.0",
+    version="1.1.0",
     author="Prabhnoor Singh",
     description="JARVIS Ultimate Edition — Low-latency multilingual desktop voice assistant",
     long_description=long_description,
     long_description_content_type="text/markdown",
-    url="https://github.com/cws2024/Jarvis-Mark-1",
+    url="https://github.com/Singh-Industry-s/Jarvis-Mark-1",
     packages=find_packages(),
     classifiers=[
         "Programming Language :: Python :: 3",

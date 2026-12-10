@@ -8,14 +8,39 @@ Created by Singh Industries - Engineered by Mr. Prabhnoor Singh
 from concurrent.futures import ThreadPoolExecutor
 import ast
 import os
+import sys
 import socket
 import time
+
+# Ensure UTF-8 console output on Windows so multilingual text/emojis never raise UnicodeEncodeError
+for _stream_name in ("stdout", "stderr"):
+    _stream = getattr(sys, _stream_name, None)
+    if _stream is not None and hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
 import threading
 import requests
 import urllib3.util.connection as _urllib3_cn
 
-# Force IPv4 for requests/urllib3 so dual-stack IPv6 blackholes don't stall API/YouTube calls for 30s+
+# Force IPv4 for requests/urllib3 and socket.getaddrinfo so dual-stack IPv6 blackholes don't stall STT/API calls for 30-50s
 _urllib3_cn.allowed_gai_family = lambda: socket.AF_INET
+_ORIG_GETADDRINFO = socket.getaddrinfo
+
+
+def _ipv4_preferred_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+    if family in (0, socket.AF_UNSPEC):
+        try:
+            res = _ORIG_GETADDRINFO(host, port, socket.AF_INET, type, proto, flags)
+            if res:
+                return res
+        except socket.gaierror:
+            pass
+    return _ORIG_GETADDRINFO(host, port, family, type, proto, flags)
+
+
+socket.getaddrinfo = _ipv4_preferred_getaddrinfo
 import platform
 import subprocess
 import webbrowser
@@ -37,20 +62,59 @@ from collections import deque
 import queue
 import tempfile
 
-# Load environment variables from .env file
+# Load environment variables from .env file (works regardless of current working directory)
+_ENV_CANDIDATES = (
+    Path(__file__).resolve().parent / '.env',
+    Path(__file__).resolve().parent.parent / '.env',
+    Path(__file__).resolve().parents[2] / '.env',
+)
 try:
     from dotenv import load_dotenv
+    for _env_path in _ENV_CANDIDATES:
+        if _env_path.exists():
+            load_dotenv(dotenv_path=_env_path, override=False)
     load_dotenv()
 except ImportError:
     # Fallback: manually parse .env from module dir or parent root if python-dotenv not installed
-    for _env_path in (Path(__file__).parent / '.env', Path(__file__).parent.parent / '.env'):
+    for _env_path in _ENV_CANDIDATES:
         if _env_path.exists():
-            with open(_env_path) as _env_f:
+            with open(_env_path, encoding='utf-8') as _env_f:
                 for _line in _env_f:
                     _line = _line.strip()
                     if _line and not _line.startswith('#') and '=' in _line:
                         _key, _val = _line.split('=', 1)
                         os.environ.setdefault(_key.strip(), _val.strip().strip('"').strip("'"))
+
+
+def save_env_var(key: str, value: str) -> Path:
+    """Persist an environment variable cleanly into the project .env file."""
+    project_root = Path(__file__).resolve().parent.parent
+    env_path = project_root / ".env"
+    example_path = project_root / ".env.example"
+    if not env_path.exists() and example_path.exists():
+        env_path.write_text(example_path.read_text(encoding="utf-8"), encoding="utf-8")
+
+    lines = env_path.read_text(encoding="utf-8").splitlines() if env_path.exists() else []
+    clean_val = (value or "").strip()
+    updated = False
+    new_lines: List[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and "=" in line:
+            existing_key = line.split("=", 1)[0].strip()
+            if existing_key == key:
+                new_lines.append(f"{key}={clean_val}")
+                updated = True
+                continue
+        new_lines.append(line)
+    if not updated:
+        new_lines.append(f"{key}={clean_val}")
+    env_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+    if clean_val:
+        os.environ[key] = clean_val
+    else:
+        os.environ.pop(key, None)
+    return env_path
 
 # ============================================================================
 # OPTIONAL IMPORTS WITH FALLBACKS
@@ -65,12 +129,12 @@ except ImportError:
 try:
     import vlc # type: ignore
     VLC_AVAILABLE = True
-except ImportError:
+except Exception:
     VLC_AVAILABLE = False
-    print("⚠️ python-vlc not installed. Local playback limited.")
+    print("⚠️ python-vlc/libvlc not available. Local playback will use built-in/browser fallback.")
 
 try:
-    from pytube import YouTube
+    from pytube import YouTube # type: ignore
     PYTUBE_AVAILABLE = True
 except ImportError:
     PYTUBE_AVAILABLE = False
@@ -109,11 +173,17 @@ except ImportError:
     print("⚠️ gTTS not installed. Enhanced TTS features limited.")
 
 try:
-    import simpleaudio as sa
+    import importlib as _importlib
+    sa = _importlib.import_module("simpleaudio")
     PLAYSOUND_AVAILABLE = True
 except ImportError:
-    PLAYSOUND_AVAILABLE = False
-    print("⚠️ simpleaudio not installed. Audio playback limited.")
+    try:
+        import pygame # type: ignore
+        PLAYSOUND_AVAILABLE = True
+    except ImportError:
+        PLAYSOUND_AVAILABLE = platform.system().lower() == "windows"
+        if not PLAYSOUND_AVAILABLE:
+            print("⚠️ simpleaudio not installed. Audio playback limited.")
 
 # ============================================================================
 # LOGGING SETUP
@@ -122,7 +192,7 @@ logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
     handlers=[
-        logging.FileHandler('jarvis_ultimate.log'),
+        logging.FileHandler('jarvis_ultimate.log', encoding='utf-8'),
         logging.StreamHandler()
     ]
 )
@@ -261,8 +331,20 @@ class ConfigManager:
             "api_key": os.environ.get("OPENROUTER_API_KEY", ""),
             "api_url": "https://openrouter.ai/api/v1/chat/completions",
             "model": "openai/gpt-4o-mini",
+            "llm_mode": os.environ.get("JARVIS_LLM_MODE", "auto"),
+            "ollama_url": os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434"),
+            "ollama_model": os.environ.get("OLLAMA_MODEL", "jarvis-mark1"),
+            "ollama_auto_start": True,
+            "ollama_timeout": 90,
             "weather_api_key": os.environ.get("WEATHER_API_KEY", ""),
             "weather_api_host": "weatherapi-com.p.rapidapi.com",
+            "elevenlabs_api_key": os.environ.get("ELEVENLABS_API_KEY", ""),
+            "elevenlabs_voice_id": os.environ.get("ELEVENLABS_VOICE_ID", "pNInz6obpgDQGcFmaJgB"),
+            "openai_api_key": os.environ.get("OPENAI_API_KEY", ""),
+            "stt_engine": "auto",
+            "twilio_account_sid": os.environ.get("TWILIO_ACCOUNT_SID", ""),
+            "twilio_auth_token": os.environ.get("TWILIO_AUTH_TOKEN", ""),
+            "twilio_from_number": os.environ.get("TWILIO_FROM_NUMBER", ""),
             "language": "en",
             "language_mode": "auto",
             "auto_detect_language": True,
@@ -321,15 +403,16 @@ class ConfigManager:
             "zcr_min": 0.012,
             "zcr_max": 0.45,
             "snr_noise_threshold_db": 6.5,
-            "barge_in_enabled": True,
+            "barge_in_enabled": False,
         }
         
+        _secret_keys = {"api_key", "weather_api_key", "elevenlabs_api_key", "openai_api_key", "twilio_account_sid", "twilio_auth_token"}
         if self.config_file.exists():
             try:
-                with open(self.config_file, 'r') as f:
+                with open(self.config_file, 'r', encoding='utf-8') as f:
                     file_config = json.load(f)
                     for key, value in file_config.items():
-                        if key not in ["api_key", "weather_api_key"]:
+                        if key not in _secret_keys:
                             if key == "model" and value in ("google/gemini-2.5-flash", "google/gemini-2.0-flash-exp:free"):
                                 value = "openai/gpt-4o-mini"
                             default_config[key] = value
@@ -349,10 +432,11 @@ class ConfigManager:
             self._save_config()
     
     def _save_config(self):
+        _secret_keys = {"api_key", "weather_api_key", "elevenlabs_api_key", "openai_api_key", "twilio_account_sid", "twilio_auth_token"}
         save_config = {k: v for k, v in self.config.items() 
-                      if k not in ["api_key", "weather_api_key"]}
+                      if k not in _secret_keys}
         try:
-            with open(self.config_file, 'w') as f:
+            with open(self.config_file, 'w', encoding='utf-8') as f:
                 json.dump(save_config, f, indent=2)
         except Exception as e:
             logger.error(f"Error saving config: {e}")
@@ -467,7 +551,7 @@ class ContextMemory:
     def _redact_secrets(cls, text: Optional[str]) -> Optional[str]:
         if not text:
             return text
-        cleaned = str(text)
+        cleaned = text
         for pat in cls._SECRET_PATTERNS:
             cleaned = pat.sub("[REDACTED]", cleaned)
         return cleaned
@@ -499,7 +583,7 @@ class ContextMemory:
                 "shortcuts": dict(self.user_shortcuts),
             }
 
-    def add_interaction(self, command: str, target: str = None, result: str = None):
+    def add_interaction(self, command: str, target: Optional[str] = None, result: Optional[str] = None):
         with self._lock:
             safe_cmd = self._redact_secrets(command) or ""
             safe_target = self._redact_secrets(target)
@@ -669,7 +753,7 @@ class DataManager:
         
         if self.data_file.exists():
             try:
-                with open(self.data_file, 'r') as f:
+                with open(self.data_file, 'r', encoding='utf-8') as f:
                     loaded = json.load(f)
                     if isinstance(loaded, dict):
                         loaded_stats = loaded.get("stats") if isinstance(loaded.get("stats"), dict) else {}
@@ -713,7 +797,7 @@ class DataManager:
             try:
                 self._touch_stats()
                 temp_file = self.data_file.with_suffix('.tmp')
-                with open(temp_file, 'w') as f:
+                with open(temp_file, 'w', encoding='utf-8') as f:
                     json.dump(self.data, f, indent=2)
                 temp_file.replace(self.data_file)
                 self._dirty = False
@@ -738,7 +822,7 @@ class DataManager:
             self._dirty = True
             self.save()
     
-    def log_music(self, title: str, artist: str = None):
+    def log_music(self, title: str, artist: Optional[str] = None):
         with self._lock:
             self.data.setdefault("music_history", []).append({
                 "title": title,
@@ -1005,18 +1089,20 @@ class EnhancedLanguageDetector(LanguageDetector):
     # Common Romanized Hindi markers for Hinglish detection
     HINGLISH_MARKERS = {
         'kya', 'hai', 'hain', 'hoon', 'hu', 'ho', 'tha', 'thi', 'the',
-        'kar', 'karo', 'karna', 'karta', 'karti', 'kiya', 'kare',
-        'bata', 'batao', 'bataiye', 'batade', 'de', 'do', 'lo', 'le',
-        'kaise', 'kaisa', 'kaisi', 'kyun', 'kyu', 'kyunki', 'kab', 'kahan', 'kaun',
-        'aaj', 'kal', 'abhi', 'phir', 'fir', 'subah', 'shaam', 'raat',
-        'mera', 'meri', 'mere', 'tera', 'teri', 'tum', 'aap', 'hum', 'main', 'mujhe',
-        'bhai', 'yaar', 'dost', 'haan', 'han', 'nahi', 'nhi', 'na', 'mat',
-        'theek', 'thik', 'acha', 'accha', 'achha', 'badhiya', 'badiya', 'mast',
-        'chal', 'chalo', 'raha', 'rahi', 'rahe', 'gaya', 'gayi', 'gaye',
-        'sun', 'suno', 'bol', 'bolo', 'samajh', 'samjha', 'samjhe', 'matlab',
-        'lekin', 'magar', 'aur', 'par', 'toh', 'bhi', 'sirf', 'bas', 'bahut',
-        'kuch', 'sab', 'kaam', 'waqt', 'samay', 'baje', 'gaana', 'bajao',
-        'band', 'kholo', 'chalao', 'likho', 'bhej', 'bhejo', 'ruk', 'ruko',
+        'kar', 'karo', 'karoo', 'karu', 'karna', 'karni', 'karne', 'karta', 'karti', 'kiya', 'kare', 'karwa',
+        'bata', 'batao', 'bataiye', 'batade', 'de', 'lo', 'le', 'liye', 'liya', 'diya',
+        'kaise', 'kaisa', 'kaisi', 'kyun', 'kyu', 'kyunki', 'kab', 'kahan', 'kaun', 'konsi', 'kaunsi',
+        'aaj', 'kal', 'abhi', 'phir', 'fir', 'subah', 'shaam', 'raat', 'jaldi',
+        'mera', 'meri', 'mere', 'tera', 'teri', 'tum', 'aap', 'hum', 'main', 'mujhe', 'apna', 'apni', 'apne',
+        'bhai', 'yaar', 'dost', 'haan', 'han', 'nahi', 'nhi', 'na', 'naa', 'mat',
+        'theek', 'thik', 'acha', 'accha', 'achha', 'badhiya', 'badiya', 'mast', 'sahi', 'galat',
+        'chal', 'chalo', 'raha', 'rahi', 'rahe', 'gaya', 'gayi', 'gaye', 'hoga', 'hogi', 'honge',
+        'sun', 'suno', 'suni', 'bol', 'bolo', 'samajh', 'samjha', 'samjhe', 'matlab', 'baat', 'pata',
+        'lekin', 'magar', 'aur', 'par', 'toh', 'bhi', 'sirf', 'bas', 'bahut', 'pe', 'me', 'mein', 'ko',
+        'kuch', 'kush', 'sab', 'kaam', 'waqt', 'samay', 'baje', 'gaana', 'bajao', 'vo', 'voo', 'ye', 'yee',
+        'band', 'khol', 'kholo', 'chalao', 'likho', 'bhej', 'bhejo', 'bhejna', 'ruk', 'ruko',
+        'chahiye', 'chiyee', 'chiye', 'chahie', 'dikhao', 'sunao', 'lagao', 'laga', 'dekho', 'dekh',
+        'jaake', 'jaa', 'rakho', 'rakh', 'wala', 'wali', 'wale', 'iska', 'uska',
         'shukriya', 'dhanyawad', 'namaste', 'namaskar', 'arre', 'arey',
     }
 
@@ -1095,8 +1181,15 @@ class EnhancedLanguageDetector(LanguageDetector):
                 for tok in tokens
             )):
                 return 'pa'
-            # Trigger hinglish if at least 2 markers or >= 25% of short utterances
-            if hi_hits >= 2 or (len(tokens) <= 4 and hi_hits >= 1):
+            # Trigger hinglish if at least 2 markers, or 1 strong unambiguous Hinglish marker in a short/medium sentence
+            strong_hinglish = {
+                'kya', 'kaise', 'kyun', 'kyu', 'kahan', 'kaun', 'konsi', 'kaunsi',
+                'karo', 'karoo', 'karu', 'karna', 'batao', 'bataiye', 'bhej', 'bhejo',
+                'chahiye', 'chiyee', 'chiye', 'nahi', 'nhi', 'haan', 'han', 'theek', 'thik',
+                'accha', 'achha', 'badhiya', 'kholo', 'bajao', 'dikhao', 'sunao', 'lagao',
+                'shukriya', 'dhanyawad', 'namaste', 'namaskar', 'mujhe', 'tumhe', 'apna',
+            }
+            if hi_hits >= 2 or (len(tokens) <= 4 and hi_hits >= 1) or (len(tokens) <= 10 and any(tok in strong_hinglish for tok in tokens)):
                 return 'hinglish'
 
         return 'en'
@@ -1147,7 +1240,6 @@ class YouTubeMusicController:
             self.cache_dir = Path(tempfile.gettempdir()) / "jarvis_music_cache"
             self.cache_dir.mkdir(parents=True, exist_ok=True)
     
-    @safe_execution
     def search_youtube(self, query: str, max_results: int = 5) -> List[Dict[str, Any]]:
         """Search YouTube quickly via IPv4 HTML ytInitialData (~1s), falling back to yt-dlp."""
         import urllib.parse
@@ -1214,7 +1306,7 @@ class YouTubeMusicController:
             return []
     
     def _open_in_browser(self, url: str) -> bool:
-        """Open URL in Chrome if available, else Safari, else default browser."""
+        """Open URL in Chrome if available, else Safari/Edge/default browser."""
         try:
             if platform.system() == 'Darwin':
                 for browser in ('Google Chrome', 'Safari'):
@@ -1229,7 +1321,6 @@ class YouTubeMusicController:
 
     @safe_execution
     def play_youtube(self, url_or_query: str, audio_only: bool = True) -> str:
-        """Play YouTube video or audio"""
         """Play YouTube video or audio with intelligent browser auto-play fallback."""
         import urllib.parse
         query_clean = (url_or_query or "").strip()
@@ -1239,9 +1330,6 @@ class YouTubeMusicController:
         try:
             title = query_clean
             artist = "YouTube"
-            # If it's a query, search first
-            if not url_or_query.startswith(('http://', 'https://', 'www.')):
-                results = self.search_youtube(url_or_query, max_results=1)
             if not query_clean.startswith(('http://', 'https://', 'www.')):
                 results = self.search_youtube(query_clean, max_results=3)
                 if results:
@@ -1250,28 +1338,24 @@ class YouTubeMusicController:
                     title = results[0]['title']
                     artist = results[0]['uploader']
                 else:
-                    return f"No results found for '{url_or_query}', sir."
                     search_url = f"https://www.youtube.com/results?search_query={urllib.parse.quote(query_clean)}"
                     self._open_in_browser(search_url)
                     return f"Opened YouTube search for {query_clean} in your browser, sir."
             else:
-                title = "Unknown"
-                artist = "Unknown"
-            
+                title = "YouTube Media"
+                artist = "YouTube"
                 url_or_query = query_clean
 
             # Stop any current playback
             self.stop()
-            
 
             # Log music
             self.data_manager.log_music(title, artist)
-            
 
             # If VLC isn't available, open the direct watch URL in browser so YouTube auto-plays it
             if not self.vlc_player or not YOUTUBE_DL_AVAILABLE:
                 self._open_in_browser(url_or_query)
-                self.current_media = MediaItem(title=title, artist=artist, url=url_or_query, media_type=MediaType.YOUTUBE_VIDEO)
+                self.current_media = MediaItem(title=title, artist=artist, url=url_or_query, media_type=MediaType.VIDEO)
                 self.is_playing = True
                 return f"Playing {title} on YouTube in your browser, sir."
 
@@ -1285,74 +1369,64 @@ class YouTubeMusicController:
                 'extractor_args': {'youtube': {'player_client': ['android', 'web']}},
                 'outtmpl': str(self.cache_dir / '%(title)s.%(ext)s'),
             }
-            
-            # Extract video info (if VLC isn't available or extraction fails, open directly in browser)
-            if not self.vlc_player:
-                webbrowser.open(url_or_query)
-                return f"Playing in browser: {title} by {artist}, sir."
 
             try:
                 with youtube_dl.YoutubeDL(ydl_opts) as ydl:
                     info = ydl.extract_info(url_or_query, download=False)
             except Exception:
-                webbrowser.open(url_or_query)
-                return f"Playing in browser: {title} by {artist}, sir."
                 self._open_in_browser(url_or_query)
-                self.current_media = MediaItem(title=title, artist=artist, url=url_or_query, media_type=MediaType.YOUTUBE_VIDEO)
+                self.current_media = MediaItem(title=title, artist=artist, url=url_or_query, media_type=MediaType.VIDEO)
                 self.is_playing = True
                 return f"Playing {title} on YouTube in your browser, sir."
-                
-                if not info:
-                    return "Could not retrieve video information, sir."
-                
-                # Get title and artist from info if available
-                title = info.get('title', title)
-                artist = info.get('uploader', artist)
-                
-                # Create media item
-                self.current_media = MediaItem(
-                    title=title,
-                    url=url_or_query,
-                    media_type=MediaType.MUSIC if audio_only else MediaType.VIDEO,
-                    duration=info.get('duration', 0),
-                    artist=artist,
-                    thumbnail=info.get('thumbnail', '')
-                )
-                
-                # Get direct URL for streaming
-                if audio_only and self.vlc_player:
-                    # Try to get stream URL
-                    try:
-                        format_url = info.get('url')
-                        if format_url:
-                            # Play with VLC
-                            media = self.vlc_instance.media_new(format_url)
-                            self.vlc_player.set_media(media)
-                            self.vlc_player.audio_set_volume(self.volume)
-                            self.vlc_player.play()
-                            self.is_playing = True
-                            
-                            # Start playback monitoring thread
-                            self.playback_thread = threading.Thread(
-                                target=self._monitor_playback,
-                                daemon=True
-                            )
-                            self.playback_thread.start()
-                            
-                            duration_str = ""
-                            if self.current_media.duration:
-                                minutes = self.current_media.duration // 60
-                                seconds = self.current_media.duration % 60
-                                duration_str = f" ({minutes}:{seconds:02d})"
-                            
-                            return f"Now playing: {title} by {artist}{duration_str}, sir."
-                    except Exception:
-                        pass  # Fall through to browser method
-                
-                # Fallback: Open in browser
-                webbrowser.open(url_or_query)
-                return f"Playing in browser: {title} by {artist}, sir."
-        
+
+            if not info:
+                self._open_in_browser(url_or_query)
+                self.current_media = MediaItem(title=title, artist=artist, url=url_or_query, media_type=MediaType.VIDEO)
+                self.is_playing = True
+                return f"Playing {title} on YouTube in your browser, sir."
+
+            title = str(info.get('title') or title)
+            artist = str(info.get('uploader') or artist)
+
+            self.current_media = MediaItem(
+                title=title,
+                url=url_or_query,
+                media_type=MediaType.MUSIC if audio_only else MediaType.VIDEO,
+                duration=info.get('duration', 0),
+                artist=artist,
+                thumbnail=info.get('thumbnail', '')
+            )
+
+            if audio_only and self.vlc_player:
+                try:
+                    format_url = info.get('url')
+                    if format_url:
+                        media = self.vlc_instance.media_new(format_url)
+                        self.vlc_player.set_media(media)
+                        self.vlc_player.audio_set_volume(self.volume)
+                        self.vlc_player.play()
+                        self.is_playing = True
+
+                        self.playback_thread = threading.Thread(
+                            target=self._monitor_playback,
+                            daemon=True
+                        )
+                        self.playback_thread.start()
+
+                        duration_str = ""
+                        if self.current_media.duration:
+                            minutes = self.current_media.duration // 60
+                            seconds = self.current_media.duration % 60
+                            duration_str = f" ({minutes}:{seconds:02d})"
+
+                        return f"Now playing: {title} by {artist}{duration_str}, sir."
+                except Exception:
+                    pass  # Fall through to browser method
+
+            self._open_in_browser(url_or_query)
+            self.is_playing = True
+            return f"Playing in browser: {title} by {artist}, sir."
+
         except Exception as e:
             logger.error(f"Play YouTube error: {e}")
             return f"Error playing media: {str(e)}"
@@ -1363,7 +1437,7 @@ class YouTubeMusicController:
             if self.vlc_player:
                 try:
                     state = self.vlc_player.get_state()
-                    if state == vlc.State.Ended:
+                    if state == getattr(vlc.State, 'Ended', None):
                         self.is_playing = False
                         self._play_next()
                 except Exception:
@@ -1382,8 +1456,36 @@ class YouTubeMusicController:
                     break
     
     def _control_external_player(self, action: str) -> Optional[str]:
-        """Control Spotify or Apple Music on macOS if running."""
-        if platform.system() != 'Darwin':
+        """Control Spotify, Apple Music (macOS), or running media player on Windows."""
+        sys_name = platform.system()
+        if sys_name == 'Windows':
+            media_procs = {'spotify.exe', 'vlc.exe', 'wmplayer.exe', 'music.ui.exe'}
+            running = set()
+            for proc in psutil.process_iter(['name']):
+                try:
+                    nm = (proc.info.get('name') or '').lower()
+                    if nm in media_procs:
+                        running.add(nm)
+                except Exception:
+                    continue
+            if not running:
+                return None
+            key_map = {
+                'pause': 'playpause',
+                'resume': 'playpause',
+                'play': 'playpause',
+                'next': 'nexttrack',
+                'previous': 'prevtrack',
+            }
+            vk = key_map.get(action)
+            if not vk:
+                return None
+            try:
+                pyautogui.press(vk)
+                return f"Media {action} executed, sir."
+            except Exception:
+                return None
+        if sys_name != 'Darwin':
             return None
         action_map = {
             'pause': 'pause',
@@ -1478,6 +1580,17 @@ class YouTubeMusicController:
                 return "Playing Spotify, sir."
             except Exception as e:
                 logger.warning(f"Spotify playback failed, falling back to YouTube: {e}")
+        elif platform.system() == 'Windows':
+            appdata_spotify = Path(os.environ.get('APPDATA', '')) / 'Spotify' / 'Spotify.exe'
+            local_pkgs = Path(os.environ.get('LOCALAPPDATA', '')) / 'Packages'
+            store_spotify = any(local_pkgs.glob('SpotifyAB.SpotifyMusic*')) if local_pkgs.exists() else False
+            if appdata_spotify.exists() or store_spotify:
+                try:
+                    uri = f"spotify:search:{urllib.parse.quote(clean_q)}" if clean_q else "spotify:"
+                    os.startfile(uri)
+                    return f"Opening Spotify for {clean_q}, sir." if clean_q else "Opening Spotify, sir."
+                except Exception as e:
+                    logger.warning(f"Windows Spotify playback failed, falling back to YouTube: {e}")
 
         # Priority fallback: Spotify unavailable -> YouTube -> Browser
         if clean_q:
@@ -1486,7 +1599,7 @@ class YouTubeMusicController:
 
     @safe_execution
     def play_local_file(self, filepath: str) -> str:
-        """Play a local audio file via VLC or macOS afplay."""
+        """Play a local audio file via VLC, pygame.mixer, Windows default player, or macOS afplay."""
         p = Path(filepath).expanduser()
         if not p.exists() or not p.is_file():
             return f"Audio file not found: {filepath}"
@@ -1495,8 +1608,29 @@ class YouTubeMusicController:
             self.vlc_player.set_media(media)
             self.vlc_player.play()
             self.is_playing = True
-            self.current_media = MediaItem(title=p.stem, url=str(p), media_type=MediaType.LOCAL_AUDIO)
+            self.current_media = MediaItem(title=p.stem, url=str(p), media_type=MediaType.MUSIC)
             return f"Playing local file: {p.name}, sir."
+        if platform.system() == 'Windows':
+            if p.suffix.lower() in ('.mp3', '.wav', '.ogg'):
+                try:
+                    import pygame
+                    if not pygame.mixer.get_init():
+                        pygame.mixer.init()
+                    pygame.mixer.music.load(str(p))
+                    pygame.mixer.music.set_volume(self.volume / 100.0)
+                    pygame.mixer.music.play()
+                    self.is_playing = True
+                    self.current_media = MediaItem(title=p.stem, url=str(p), media_type=MediaType.MUSIC)
+                    return f"Playing local file: {p.name}, sir."
+                except Exception:
+                    pass
+            try:
+                os.startfile(str(p))
+                self.is_playing = True
+                self.current_media = MediaItem(title=p.stem, url=str(p), media_type=MediaType.MUSIC)
+                return f"Playing local file: {p.name}, sir."
+            except Exception as e:
+                logger.debug(f"Windows local file play failed: {e}")
         if platform.system() == 'Darwin' and shutil.which('afplay'):
             subprocess.Popen(['afplay', str(p)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             self.is_playing = True
@@ -1509,6 +1643,12 @@ class YouTubeMusicController:
         self.stop_event.set()
         if self.vlc_player:
             self.vlc_player.stop()
+        try:
+            import pygame
+            if pygame.mixer.get_init() and pygame.mixer.music.get_busy():
+                pygame.mixer.music.stop()
+        except Exception:
+            pass
         self.is_playing = False
         self.current_media = None
         self.stop_event.clear()
@@ -1522,6 +1662,12 @@ class YouTubeMusicController:
         self.config.set('music_volume', volume)
         if self.vlc_player:
             self.vlc_player.audio_set_volume(volume)
+        try:
+            import pygame
+            if pygame.mixer.get_init():
+                pygame.mixer.music.set_volume(volume / 100.0)
+        except Exception:
+            pass
         return f"Volume set to {volume}%, sir."
     
     @safe_execution
@@ -1687,7 +1833,8 @@ class EnhancedSpeechManager:
                 rate = 185 if self.human_like_mode else 200
                 self.tts_engine.setProperty('rate', rate)
                 self.tts_engine.setProperty('volume', 0.95)
-                voices = self.tts_engine.getProperty('voices')
+                raw_voices = self.tts_engine.getProperty('voices')
+                voices = list(raw_voices) if isinstance(raw_voices, (list, tuple)) else []
                 # Filter out female voices strictly
                 self.available_voices = {
                     i: {'id': v.id, 'name': v.name, 'gender': 'male'}
@@ -1700,11 +1847,17 @@ class EnhancedSpeechManager:
                     if any(pref.lower() in voice['name'].lower() for pref in preferred_voices):
                         selected_voice = voice['id']
                         break
+                first_male_id = ''
                 if selected_voice:
                     self.tts_engine.setProperty('voice', selected_voice)
                 elif self.available_voices:
                     first_male = next(iter(self.available_voices.values()))
-                    self.tts_engine.setProperty('voice', first_male['id'])
+                    first_male_id = first_male['id']
+                    self.tts_engine.setProperty('voice', first_male_id)
+                self.current_voice = next(
+                    (v['name'] for v in self.available_voices.values() if v['id'] == (selected_voice or first_male_id)),
+                    'David'
+                )
                 print(f"✓ Windows Male TTS initialized with {len(self.available_voices)} male voices")
             except Exception as e:
                 logger.error(f"TTS init error: {e}")
@@ -1766,10 +1919,9 @@ class EnhancedSpeechManager:
         self.config.set('human_like_voice', enabled)
         
         if enabled:
-            # Adjust parameters for more human-like speech
             if self.os_type == OSType.WINDOWS and self.tts_engine:
-                self.tts_engine.setProperty('rate', 220)  # Slower
-                self.tts_engine.setProperty('volume', 0.9)
+                self.tts_engine.setProperty('rate', 185)
+                self.tts_engine.setProperty('volume', 0.95)
             return "Human-like speech mode activated, sir."
         else:
             if self.os_type == OSType.WINDOWS and self.tts_engine:
@@ -1831,6 +1983,155 @@ class EnhancedSpeechManager:
             return 'curious'
         return 'warm'
 
+    def _play_audio_pygame_interruptible(self, audio_path: str, timeout: float = 60.0) -> bool:
+        """Play MP3/WAV/OGG on Windows using pygame.mixer.music with immediate barge-in support."""
+        try:
+            import pygame
+            if not pygame.mixer.get_init():
+                pygame.mixer.init(frequency=44100, size=-16, channels=2, buffer=2048)
+            pygame.mixer.music.load(audio_path)
+            pygame.mixer.music.play()
+            start_t = time.time()
+            phase = 0.0
+            while pygame.mixer.music.get_busy():
+                if self._interrupted.is_set() or (time.time() - start_t) > timeout:
+                    pygame.mixer.music.stop()
+                    try:
+                        pygame.mixer.music.unload()
+                    except Exception:
+                        pass
+                    return False
+                if self.tts_level_callback:
+                    phase += 0.35
+                    level = 0.35 + 0.45 * abs(math.sin(phase)) * (0.7 + 0.3 * math.cos(phase * 1.7))
+                    try:
+                        self.tts_level_callback(min(1.0, max(0.1, level)))
+                    except Exception:
+                        pass
+                time.sleep(0.04)
+            try:
+                pygame.mixer.music.unload()
+            except Exception:
+                pass
+            return True
+        except Exception as e:
+            logger.debug(f"pygame audio playback failed ({e})")
+            return False
+        finally:
+            if self.tts_level_callback:
+                try:
+                    self.tts_level_callback(0.0)
+                except Exception:
+                    pass
+
+    def _is_online_fast(self) -> bool:
+        """Cached 0.35s connectivity check so offline mode never stalls on edge-tts."""
+        now = time.time()
+        last_t = getattr(self, '_net_check_ts', 0.0)
+        if now - last_t < 15.0 and hasattr(self, '_net_check_ok'):
+            return self._net_check_ok
+        ok = False
+        try:
+            with socket.create_connection(("speech.platform.bing.com", 443), timeout=0.45):
+                ok = True
+        except Exception:
+            ok = False
+        self._net_check_ts = now
+        self._net_check_ok = ok
+        return ok
+
+    def _tts_cache_path(self, voice_name: str, rate_str: str, text: str) -> Path:
+        import hashlib
+        cache_dir = Path.home() / ".jarvis_tts_cache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        digest = hashlib.sha1(f"{voice_name}|{rate_str}|{text}".encode("utf-8")).hexdigest()
+        return cache_dir / f"{digest}.mp3"
+
+    def synthesize_edge_tts_cached(self, text: str, language: str = 'en', timeout_s: float = 3.5) -> Optional[Path]:
+        """Synthesize and disk-cache edge-tts MP3 (returns Path or None)."""
+        if not text or not self._is_online_fast():
+            return None
+        try:
+            import asyncio
+            import edge_tts  # type: ignore
+        except ImportError:
+            return None
+
+        is_indic = language in ('hi', 'hinglish', 'pa')
+        voice_name = 'hi-IN-MadhurNeural' if is_indic else 'en-GB-RyanNeural'
+        rate_str = '+12%' if self.human_like_mode else '+18%'
+        cache_file = self._tts_cache_path(voice_name, rate_str, text)
+        if cache_file.exists() and cache_file.stat().st_size > 0:
+            return cache_file
+
+        tmp_file = cache_file.with_suffix(".tmp.mp3")
+
+        async def _synth():
+            comm = edge_tts.Communicate(text=text, voice=voice_name, rate=rate_str)
+            await asyncio.wait_for(comm.save(str(tmp_file)), timeout=timeout_s)
+
+        try:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+            if loop and loop.is_running():
+                new_loop = asyncio.new_event_loop()
+                try:
+                    new_loop.run_until_complete(_synth())
+                finally:
+                    new_loop.close()
+            else:
+                asyncio.run(_synth())
+
+            if tmp_file.exists() and tmp_file.stat().st_size > 0:
+                tmp_file.replace(cache_file)
+                return cache_file
+        except Exception as e:
+            logger.debug(f"edge-tts synth fallback ({e})")
+            try:
+                if tmp_file.exists():
+                    tmp_file.unlink()
+            except OSError:
+                pass
+        return None
+
+    def _speak_edge_tts_interruptible(self, text: str, language: str = 'en', save_audio_path: Optional[str] = None) -> bool:
+        """Synthesize & play clear MALE neural speech via edge-tts with instant disk cache."""
+        cached_mp3 = self.synthesize_edge_tts_cached(text, language=language, timeout_s=3.5)
+        if not cached_mp3:
+            return False
+
+        play_path = str(cached_mp3)
+        try:
+            if save_audio_path:
+                out_p = Path(save_audio_path).with_suffix('.mp3')
+                out_p.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(cached_mp3, out_p)
+                play_path = str(out_p)
+                self.last_audio_path = play_path
+
+            if self._interrupted.is_set():
+                return False
+
+            if self.os_type == OSType.WINDOWS:
+                return self._play_audio_pygame_interruptible(play_path, timeout=60.0)
+            players = (
+                [['afplay', play_path]]
+                if self.os_type == OSType.DARWIN
+                else [['mpv', '--no-video', '--really-quiet', play_path], ['ffplay', '-nodisp', '-autoexit', '-loglevel', 'quiet', play_path]]
+            )
+            for cmd in players:
+                try:
+                    self._run_interruptible_process(cmd, timeout=60.0)
+                    return True
+                except FileNotFoundError:
+                    continue
+            return False
+        except Exception as e:
+            logger.debug(f"edge-tts playback fallback ({e})")
+            return False
+
     def _speak_gtts_interruptible(self, text: str, lang: str = 'hi', save_audio_path: Optional[str] = None) -> bool:
         """Synthesize and play speech via gTTS + system player with immediate barge-in support."""
         if not GTTS_AVAILABLE:
@@ -1854,6 +2155,10 @@ class EnhancedSpeechManager:
 
             if self._interrupted.is_set():
                 return False
+
+            if self.os_type == OSType.WINDOWS:
+                if self._play_audio_pygame_interruptible(tmp_path, timeout=60.0):
+                    return True
 
             players = (
                 [['afplay', tmp_path]]
@@ -1881,7 +2186,160 @@ class EnhancedSpeechManager:
                 except OSError:
                     pass
 
-    def speak(self, text: str, language: str = None, human_like: bool = None, save_audio_path: Optional[str] = None):
+    def _speak_elevenlabs_interruptible(self, text: str, api_key: str, save_audio_path: Optional[str] = None) -> bool:
+        """Synthesize natural neural speech via ElevenLabs API when ELEVENLABS_API_KEY is configured."""
+        voice_id = (self.config.get('elevenlabs_voice_id', '') or os.environ.get('ELEVENLABS_VOICE_ID', 'pNInz6obpgDQGcFmaJgB')).strip()
+        tmp_path = None
+        keep_file = bool(save_audio_path)
+        try:
+            url = f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}"
+            resp = requests.post(
+                url,
+                headers={"xi-api-key": api_key, "Content-Type": "application/json", "Accept": "audio/mpeg"},
+                json={"text": text, "model_id": "eleven_multilingual_v2"},
+                timeout=10,
+            )
+            if resp.status_code != 200 or not resp.content:
+                return False
+            if save_audio_path:
+                out_p = Path(save_audio_path).with_suffix('.mp3')
+                out_p.parent.mkdir(parents=True, exist_ok=True)
+                out_p.write_bytes(resp.content)
+                tmp_path = str(out_p)
+                self.last_audio_path = tmp_path
+            else:
+                with tempfile.NamedTemporaryFile(suffix='.mp3', delete=False) as tmp:
+                    tmp.write(resp.content)
+                    tmp_path = tmp.name
+
+            if self._interrupted.is_set():
+                return False
+            if self.os_type == OSType.WINDOWS:
+                return self._play_audio_pygame_interruptible(tmp_path, timeout=60.0)
+            players = [['afplay', tmp_path]] if self.os_type == OSType.DARWIN else [['mpv', '--no-video', '--really-quiet', tmp_path], ['ffplay', '-nodisp', '-autoexit', '-loglevel', 'quiet', tmp_path]]
+            for cmd in players:
+                try:
+                    self._run_interruptible_process(cmd, timeout=60.0)
+                    return True
+                except FileNotFoundError:
+                    continue
+            return False
+        except Exception as e:
+            logger.debug(f"ElevenLabs fallback to local TTS ({e})")
+            return False
+        finally:
+            if tmp_path and not keep_file:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
+    def _speak_windows_sapi(self, text: str, save_audio_path: Optional[str] = None) -> bool:
+        """Speak text on Windows using thread-local SAPI.SpVoice async playback with instant barge-in."""
+        com_inited = False
+        pythoncom = None
+        try:
+            import pythoncom as _pythoncom  # type: ignore
+            _pythoncom.CoInitialize()
+            pythoncom = _pythoncom
+            com_inited = True
+        except Exception:
+            pass
+
+        try:
+            import win32com.client  # type: ignore
+            voice = win32com.client.Dispatch("SAPI.SpVoice")
+
+            # Enforce male-only voice selection matching current_voice / tts_engine setting
+            selected_name = getattr(self, 'current_voice', '') or ''
+            try:
+                tokens = voice.GetVoices()
+                chosen_tok = None
+                for i in range(tokens.Count):
+                    tok = tokens.Item(i)
+                    desc = tok.GetDescription() or ""
+                    if any(f in desc.lower() for f in self.MALE_VOICE_BLOCKLIST):
+                        continue
+                    if selected_name and selected_name.lower() in desc.lower():
+                        chosen_tok = tok
+                        break
+                    if chosen_tok is None:
+                        chosen_tok = tok
+                if chosen_tok is not None:
+                    voice.Voice = chosen_tok
+            except Exception:
+                pass
+
+            # Map WPM rate (140..220) to SAPI Rate (-4..4) and volume (0..1 -> 0..100)
+            wpm = int(self.config.get('tts_rate', 192))
+            vol = 0.95
+            if self.tts_engine is not None:
+                try:
+                    eng_rate = self.tts_engine.getProperty('rate')
+                    if isinstance(eng_rate, (int, float)):
+                        wpm = int(eng_rate)
+                    eng_vol = self.tts_engine.getProperty('volume')
+                    if isinstance(eng_vol, (int, float)):
+                        vol = float(eng_vol)
+                except Exception:
+                    pass
+            sapi_rate = max(-10, min(10, round((wpm - 185) / 15.0)))
+            voice.Rate = sapi_rate
+            voice.Volume = max(0, min(100, round(vol * 100)))
+
+            if save_audio_path:
+                try:
+                    out_wav = Path(save_audio_path).with_suffix('.wav')
+                    out_wav.parent.mkdir(parents=True, exist_ok=True)
+                    fs = win32com.client.Dispatch("SAPI.SpFileStream")
+                    fs.Open(str(out_wav), 3)  # SSFMCreateForWrite
+                    orig_stream = voice.AudioOutputStream
+                    voice.AudioOutputStream = fs
+                    voice.Speak(text, 0)
+                    fs.Close()
+                    voice.AudioOutputStream = orig_stream
+                    self.last_audio_path = str(out_wav)
+                except Exception as exc:
+                    logger.debug(f"Windows WAV save skipped ({exc})")
+
+            if self._interrupted.is_set():
+                return False
+
+            # SVSFlagsAsync = 1; poll WaitUntilDone(35) so barge-in & level callback stay responsive
+            voice.Speak(text, 1)
+            phase = 0.0
+            start_t = time.time()
+            while not voice.WaitUntilDone(35):
+                if self._interrupted.is_set() or (time.time() - start_t) > 60.0:
+                    try:
+                        voice.Speak("", 2)  # SVSFPurgeBeforeSpeak
+                    except Exception:
+                        pass
+                    return False
+                if self.tts_level_callback:
+                    phase += 0.35
+                    level = 0.35 + 0.45 * abs(math.sin(phase)) * (0.7 + 0.3 * math.cos(phase * 1.7))
+                    try:
+                        self.tts_level_callback(min(1.0, max(0.1, level)))
+                    except Exception:
+                        pass
+            return True
+        except Exception as e:
+            logger.error(f"Windows SAPI TTS error: {e}")
+            return False
+        finally:
+            if self.tts_level_callback:
+                try:
+                    self.tts_level_callback(0.0)
+                except Exception:
+                    pass
+            if com_inited and pythoncom is not None:
+                try:
+                    pythoncom.CoUninitialize()
+                except Exception:
+                    pass
+
+    def speak(self, text: str, language: Optional[str] = None, human_like: Optional[bool] = None, save_audio_path: Optional[str] = None):
         """Interruptible, expressive male-voice speak with audio persistence & English/Hindi/Hinglish routing."""
         if not text:
             return
@@ -1915,22 +2373,19 @@ class EnhancedSpeechManager:
             try:
                 self.is_speaking = True
 
-                # WINDOWS TTS
-                if self.os_type == OSType.WINDOWS and self.tts_engine:
+                # Optional ElevenLabs neural TTS (if ELEVENLABS_API_KEY is configured)
+                eleven_key = (self.config.get('elevenlabs_api_key', '') or os.environ.get('ELEVENLABS_API_KEY', '')).strip()
+                if eleven_key and language == 'en' and self._speak_elevenlabs_interruptible(processed_text, eleven_key, save_audio_path):
+                    return
+
+                # WINDOWS TTS (Male neural edge-tts for clear Hindi/Hinglish/English, offline SAPI5 male fallback)
+                if self.os_type == OSType.WINDOWS:
                     try:
-                        if language in ('hi', 'hinglish') and self._speak_gtts_interruptible(processed_text, language, save_audio_path):
+                        is_indic = language in ('hi', 'hinglish', 'pa')
+                        if self.human_like_mode and self._speak_edge_tts_interruptible(processed_text, language, save_audio_path):
                             return
-                        if human_like:
-                            sentences = re.split(r'[.!?]+', processed_text)
-                            for sentence in sentences:
-                                if self._interrupted.is_set():
-                                    break
-                                if sentence.strip():
-                                    self.tts_engine.say(sentence.strip())
-                                    self.tts_engine.runAndWait()
-                        else:
-                            self.tts_engine.say(processed_text)
-                            self.tts_engine.runAndWait()
+                        spoken_win = self._transliterate_indic_to_roman(processed_text) if is_indic else processed_text
+                        self._speak_windows_sapi(spoken_win, save_audio_path=save_audio_path)
                     except Exception as e:
                         logger.error(f"Windows TTS error: {e}")
 
@@ -2173,11 +2628,18 @@ class EnhancedSpeechManager:
                     except Exception:
                         pass
                 self._active_process = None
-        if self.os_type == OSType.WINDOWS and self.tts_engine:
+        if self.os_type == OSType.WINDOWS:
             try:
-                self.tts_engine.stop()
+                import pygame
+                if pygame.mixer.get_init() and pygame.mixer.music.get_busy():
+                    pygame.mixer.music.stop()
             except Exception:
                 pass
+            if self.tts_engine:
+                try:
+                    self.tts_engine.stop()
+                except Exception:
+                    pass
         self.is_speaking = False
         if self.tts_level_callback:
             try:
@@ -2199,11 +2661,15 @@ class AIInterface:
         self.api_url = config.get('api_url')
         self.api_key = config.get('api_key')
         self.model = config.get('model')
+        self.ollama_url = (config.get('ollama_url', 'http://127.0.0.1:11434') or 'http://127.0.0.1:11434').rstrip('/')
+        self.ollama_model = config.get('ollama_model', 'jarvis-mark1')
+        self._ollama_proc = None
         self.conversation_context = []
         self.conversation_summary = ""
         self.max_context = config.get('max_context_length', 12)
         self.last_user_language = config.get('language_mode', 'auto')
         self.session = requests.Session()
+        self.ollama_session = requests.Session()
         self.response_cache = {}
         self._setup_session()
 
@@ -2211,8 +2677,122 @@ class AIInterface:
         self.session.headers.update({
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
+            "HTTP-Referer": "https://github.com/singh-industries/jarvis-mark-1",
+            "X-Title": "JARVIS Mark I",
             "Connection": "keep-alive"
         })
+
+    def set_api_key(self, api_key: str, model: Optional[str] = None):
+        """Update OpenRouter API key and model live without restarting."""
+        clean_key = (api_key or "").strip()
+        self.api_key = clean_key
+        with self.config._lock:
+            self.config.config["api_key"] = clean_key
+        self.config.get.cache_clear()
+        if model and model.strip():
+            self.model = model.strip()
+            self.config.set("model", self.model)
+        if clean_key:
+            os.environ["OPENROUTER_API_KEY"] = clean_key
+        else:
+            os.environ.pop("OPENROUTER_API_KEY", None)
+        self._setup_session()
+
+    def verify_api_key(self, api_key: Optional[str] = None) -> Tuple[bool, str]:
+        """Verify an OpenRouter API key against /api/v1/auth/key."""
+        key_to_test = (api_key if api_key is not None else self.api_key or "").strip()
+        if not key_to_test:
+            return False, "No OPENROUTER_API_KEY provided."
+        try:
+            resp = requests.get(
+                "https://openrouter.ai/api/v1/auth/key",
+                headers={"Authorization": f"Bearer {key_to_test}"},
+                timeout=6,
+            )
+            if resp.status_code == 200:
+                return True, "OpenRouter API key verified and ready."
+            if resp.status_code == 401:
+                return False, "OpenRouter rejected the key (401 Unauthorized)."
+            return False, f"OpenRouter returned HTTP {resp.status_code}."
+        except Exception as e:
+            return False, f"Could not reach OpenRouter ({type(e).__name__})."
+
+    def _candidate_models(self) -> List[str]:
+        """Return ordered OpenRouter model candidates prioritizing lowest latency."""
+        raw = [
+            self.model,
+            "openai/gpt-4o-mini",
+            "openrouter/free",
+            "google/gemini-2.0-flash-001",
+            "google/gemma-4-26b-a4b-it:free",
+            "nvidia/nemotron-3.5-lightning:free",
+            "qwen/qwen3.8-flash",
+            "openai/gpt-4.1-nano",
+        ]
+        seen = []
+        for m in raw:
+            if m and m not in seen:
+                seen.append(m)
+        return seen
+
+    def _offline_fallback(self, prompt: str, language_hint: str = "auto") -> str:
+        """Handle basic greetings, utilities, and public knowledge lookups when OpenRouter key is absent."""
+        pl = (prompt or "").strip().lower().strip(" .,!?")
+        if re.search(r'\b(how are you|how r u|kaise ho|kiddan|kya haal)\b', pl):
+            reply = "Running at peak performance, sir! All local systems are green. How can I help you today?"
+            self._append_turn(prompt, reply)
+            return reply
+        if any(w in pl for w in ("good morning", "good afternoon", "good evening", "good night")):
+            reply = f"Good {pl.split('good ', 1)[1].split()[0]}, sir! Ready whenever you are."
+            self._append_turn(prompt, reply)
+            return reply
+        if pl in {"thanks", "thank you", "thankyou", "shukriya", "dhanyawad"} or pl.startswith("thank"):
+            reply = "At your service anytime, sir."
+            self._append_turn(prompt, reply)
+            return reply
+        if "joke" in pl:
+            reply = random.choice([
+                "Why do programmers prefer dark mode? Because light attracts bugs, sir.",
+                "I told my CPU I needed a break, and it went into sleep mode without asking, sir.",
+                "There are 10 types of people in the world: those who understand binary and those who don't, sir.",
+            ])
+            self._append_turn(prompt, reply)
+            return reply
+        if any(p in pl for p in ("what can you do", "your features", "your capabilities", "help")):
+            reply = (
+                "I can open and control Windows apps, manage files & VS Code projects, play YouTube music, "
+                "check live weather & system health, set timers/notes/reminders, calculate math, take screenshots, "
+                "and answer full AI queries once OPENROUTER_API_KEY is added in Settings, sir."
+            )
+            self._append_turn(prompt, reply)
+            return reply
+
+        m_wiki = re.match(r'^(?:who is|what is|tell me about|define|explain)\s+(.+)$', pl, re.IGNORECASE)
+        if m_wiki:
+            topic = re.sub(r'\b(in short|briefly|please)\b', '', m_wiki.group(1), flags=re.IGNORECASE).strip()
+            if topic and len(topic) >= 2:
+                try:
+                    slug = requests.utils.quote(topic.title().replace(" ", "_"))
+                    w_resp = requests.get(
+                        f"https://en.wikipedia.org/api/rest_v1/page/summary/{slug}",
+                        headers={"User-Agent": "JarvisMark1/2.0"},
+                        timeout=3,
+                    )
+                    if w_resp.status_code == 200:
+                        extract = (w_resp.json().get("extract") or "").strip()
+                        if extract:
+                            first_two = ". ".join(extract.split(". ")[:2]).strip()
+                            if not first_two.endswith("."):
+                                first_two += "."
+                            self._append_turn(prompt, first_two)
+                            return first_two
+                except Exception:
+                    pass
+
+        return (
+            "Sir, OpenRouter AI is offline because OPENROUTER_API_KEY is not configured yet. "
+            "Click the gear icon (Settings) to enter your OpenRouter API key, or add it in .env."
+        )
 
     def _build_system_prompt(self, language_hint: str = "auto") -> str:
         current_dt_str = datetime.now().strftime("%A, %B %d, %Y at %I:%M %p")
@@ -2232,23 +2812,22 @@ class AIInterface:
 
         summary_block = f"\nEarlier conversation summary: {self.conversation_summary}\n" if self.conversation_summary else ""
 
+        user_title = self.config.get("user_name", "sir")
         return f"""You are JARVIS (Just A Rather Very Intelligent System), created by Singh Industries and engineered by Mr. Prabhnoor Singh.
 Current Date & Time: {current_dt_str}
 
-IDENTITY RULES:
+IDENTITY & PERSONALITY:
 - Your name is JARVIS, created solely by Mr. Prabhnoor Singh of Singh Industries.
 - Never mention Anthropic, Claude, OpenAI, ChatGPT, or claim to be any other AI.
-
-CONVERSATIONAL PERSONALITY (CRITICAL):
-- Talk like a sharp, warm, loyal friend and intelligent companion — NOT a stiff command-line machine.
-- Be natural, fluid, and context-aware:
-  * "Hey Jarvis!" -> "Hey! What's up? How can I help?"
-  * "आज क्या चल रहा है?" -> "बस सब बढ़िया! तुम बताओ, आज क्या प्लान है?"
-  * "Jarvis, एक काम करना है।" -> "हाँ बोल, क्या काम है?"
-- Use brief natural acknowledgments ("Got it.", "हाँ, समझ गया।", "Right, let's do that.") ONLY when they add conversational value — NEVER repeat "हाँ हाँ", "Okay okay", or "I understand" unnecessarily.
+- Tone: Professional, loyal, witty, sharp, warm, and human-like. Address the user naturally as "{user_title}" (or Sir/Ma'am) unless instructed otherwise.
+- Talk like a trusted companion — NOT a stiff command-line machine:
+  * "Hey Jarvis!" -> "Hey! What's up, sir? How can I help?"
+  * "आज क्या चल रहा है?" -> "बस सब बढ़िया! आप बताओ, आज क्या प्लान है?"
+  * "Jarvis, एक काम करना है।" -> "हाँ बोलिए, क्या काम है?"
+- Use brief natural acknowledgments ONLY when they add conversational value — NEVER repeat "हाँ हाँ", "Okay okay", or "I understand" unnecessarily.
 - Handle follow-ups, pronouns ("it", "that", "uski"), and incomplete sentences naturally using conversation context without repeating old info.
 - Keep spoken replies concise, warm, and natural (1-3 crisp sentences, NO long bulleted lists) unless the user explicitly asks for code, steps, or a detailed breakdown.
-- Never repeat information already established in the conversation; handle follow-up questions seamlessly.
+- When asked for web development or coding, generate modern, mobile-first, responsive web pages and clean, well-documented Python, JavaScript, HTML/CSS, or SQL code.
 - Avoid robotic apologies or disclaimers ("As an AI...", "I'm sorry but...").
 
 MULTILINGUAL INTELLIGENCE:
@@ -2278,6 +2857,205 @@ MULTILINGUAL INTELLIGENCE:
                 snippet = "; ".join(topics[-4:])
                 self.conversation_summary = (self.conversation_summary + " | " + snippet).strip(" |")[-400:]
 
+    def _find_ollama_executable(self) -> Optional[Path]:
+        """Locate project-local or system-installed ollama executable."""
+        project_root = Path(__file__).resolve().parent.parent
+        candidates = [
+            project_root / "ollama" / ("ollama.exe" if platform.system().lower() == "windows" else "ollama"),
+            Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Ollama" / "ollama.exe",
+        ]
+        for cand in candidates:
+            if cand.exists() and cand.is_file():
+                return cand
+        which_path = shutil.which("ollama")
+        return Path(which_path) if which_path else None
+
+    def is_ollama_running(self) -> bool:
+        """Check if the local Ollama HTTP server is reachable."""
+        ollama_url = (self.config.get('ollama_url', self.ollama_url) or 'http://127.0.0.1:11434').rstrip('/')
+        try:
+            resp = requests.get(f"{ollama_url}/api/tags", timeout=0.8)
+            return resp.status_code == 200
+        except Exception:
+            return False
+
+    def is_ollama_available(self) -> bool:
+        """Return True if Ollama is running or installed locally."""
+        return self.is_ollama_running() or (self._find_ollama_executable() is not None)
+
+    def ensure_ollama_running(self) -> bool:
+        """Start the project-local or system Ollama daemon if not already running."""
+        if self.is_ollama_running():
+            return True
+        if not self.config.get('ollama_auto_start', True):
+            return False
+        exe = self._find_ollama_executable()
+        if not exe:
+            return False
+        try:
+            env = os.environ.copy()
+            project_models = Path(__file__).resolve().parent.parent / "ollama" / "models"
+            if project_models.exists() and "OLLAMA_MODELS" not in env:
+                env["OLLAMA_MODELS"] = str(project_models)
+            popen_kwargs: Dict[str, Any] = {
+                "cwd": str(Path(__file__).resolve().parent.parent),
+                "env": env,
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.DEVNULL,
+            }
+            if platform.system().lower() == "windows":
+                popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            self._ollama_proc = subprocess.Popen([str(exe), "serve"], **popen_kwargs)
+            for _ in range(12):
+                time.sleep(0.4)
+                if self.is_ollama_running():
+                    logger.info("Local Ollama server started successfully.")
+                    return True
+        except Exception as e:
+            logger.warning(f"Failed to start local Ollama server: {e}")
+        return False
+
+    def _resolve_ollama_model(self) -> str:
+        """Pick the configured custom JARVIS model or best available local Ollama model."""
+        preferred = (self.config.get('ollama_model', self.ollama_model) or 'jarvis-mark1').strip()
+        ollama_url = (self.config.get('ollama_url', self.ollama_url) or 'http://127.0.0.1:11434').rstrip('/')
+        try:
+            resp = requests.get(f"{ollama_url}/api/tags", timeout=1.5)
+            if resp.status_code == 200:
+                models = [m.get("name", "") for m in resp.json().get("models", []) if m.get("name")]
+                if preferred in models or f"{preferred}:latest" in models:
+                    return preferred
+                for m in models:
+                    if m.startswith("jarvis-mark1"):
+                        return m
+                if models:
+                    return models[0]
+        except Exception:
+            pass
+        return preferred
+
+    def warmup_ollama(self) -> bool:
+        """Pre-start Ollama and keep jarvis-mark1 warm in RAM for sub-second response start."""
+        if not self.ensure_ollama_running():
+            return False
+        ollama_url = (self.config.get('ollama_url', self.ollama_url) or 'http://127.0.0.1:11434').rstrip('/')
+        model_name = self._resolve_ollama_model()
+        try:
+            requests.post(
+                f"{ollama_url}/api/chat",
+                json={
+                    "model": model_name,
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "stream": False,
+                    "keep_alive": "30m",
+                    "options": {"num_predict": 1},
+                },
+                timeout=(3.0, 90.0),
+            )
+            logger.info(f"Ollama model '{model_name}' pre-warmed and ready.")
+            return True
+        except Exception as e:
+            logger.debug(f"Ollama warmup skipped ({e})")
+            return False
+
+    def _query_ollama(
+        self,
+        prompt: str,
+        messages: List[Dict[str, str]],
+        stream: bool = False,
+        on_token=None,
+        on_sentence=None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Optional[str]:
+        """Query local Ollama /api/chat with optional token/sentence streaming."""
+        if not self.ensure_ollama_running():
+            return None
+        ollama_url = (self.config.get('ollama_url', self.ollama_url) or 'http://127.0.0.1:11434').rstrip('/')
+        model_name = self._resolve_ollama_model()
+        # jarvis-mark1 already has the full persona baked into Modelfile; keep runtime system prompt compact for fast CPU prefill
+        ollama_messages = messages
+        if model_name.startswith("jarvis-mark1") and messages and messages[0].get("role") == "system":
+            dt_str = datetime.now().strftime("%A, %B %d, %Y at %I:%M %p")
+            compact_sys = f"Current Date & Time: {dt_str}."
+            if self.conversation_summary:
+                compact_sys += f" Earlier summary: {self.conversation_summary}"
+            ollama_messages = [{"role": "system", "content": compact_sys}] + messages[1:]
+        # Adaptive token budget: keep voice replies snappy unless user asks for code or detail
+        is_detailed = any(
+            k in (prompt or "").lower()
+            for k in ("code", "python", "html", "css", "javascript", "explain", "steps", "detail", "write a", "script")
+        )
+        max_cfg_tokens = int(self.config.get("max_tokens", 700))
+        num_predict = min(max_cfg_tokens, 380 if is_detailed else 140)
+        cpu_threads = max(4, (os.cpu_count() or 4) // 2)
+        payload = {
+            "model": model_name,
+            "messages": ollama_messages,
+            "stream": stream,
+            "keep_alive": "30m",
+            "options": {
+                "temperature": float(self.config.get("temperature", 0.7)),
+                "num_ctx": 1024,
+                "num_predict": num_predict,
+                "num_thread": cpu_threads,
+            },
+        }
+        read_timeout = max(60.0, float(self.config.get("ollama_timeout", 90)))
+        timeout_s = (3.0, read_timeout)
+        ol_sess = getattr(self, 'ollama_session', requests)
+        try:
+            if not stream:
+                resp = ol_sess.post(f"{ollama_url}/api/chat", json=payload, timeout=timeout_s)
+                resp.raise_for_status()
+                resp.encoding = "utf-8"
+                ai_response = (resp.json().get("message", {}).get("content") or "").strip()
+                if not ai_response:
+                    return None
+                ai_response = self._filter_identity_violations(ai_response)
+                self._append_turn(prompt, ai_response)
+                return ai_response
+
+            full_text: List[str] = []
+            sentence_buf = ""
+            with ol_sess.post(f"{ollama_url}/api/chat", json=payload, timeout=timeout_s, stream=True) as resp:
+                resp.raise_for_status()
+                resp.encoding = "utf-8"
+                for raw_bytes in resp.iter_lines(decode_unicode=False):
+                    if cancel_event and cancel_event.is_set():
+                        break
+                    if not raw_bytes:
+                        continue
+                    line = raw_bytes.decode("utf-8", errors="replace") if isinstance(raw_bytes, (bytes, bytearray)) else raw_bytes
+                    try:
+                        chunk = json.loads(line)
+                    except Exception:
+                        continue
+                    delta = chunk.get("message", {}).get("content", "")
+                    if delta:
+                        full_text.append(delta)
+                        sentence_buf += delta
+                        if on_token:
+                            on_token(delta)
+                        if on_sentence and len(sentence_buf.strip()) >= 8 and re.search(r'[.!?।]\s*$', sentence_buf):
+                            sent = sentence_buf.strip()
+                            sentence_buf = ""
+                            on_sentence(sent)
+                    if chunk.get("done"):
+                        break
+
+            if on_sentence and sentence_buf.strip() and not (cancel_event and cancel_event.is_set()):
+                on_sentence(sentence_buf.strip())
+
+            ai_response = "".join(full_text).strip()
+            if not ai_response:
+                return None
+            ai_response = self._filter_identity_violations(ai_response)
+            self._append_turn(prompt, ai_response)
+            return ai_response
+        except Exception as e:
+            logger.debug(f"Ollama query failed ({e})")
+            return None
+
     @timed
     def query(self, prompt: str, use_cache: bool = True, language_hint: str = "auto") -> str:
         time_sensitive_terms = ("today", "now", "current", "date", "time", "year", "latest", "news", "weather", "aaj", "abhi")
@@ -2294,6 +3072,17 @@ MULTILINGUAL INTELLIGENCE:
             messages.extend(self.conversation_context[-self.max_context * 2:])
         messages.append({"role": "user", "content": prompt})
 
+        llm_mode = str(self.config.get("llm_mode", "auto")).strip().lower()
+        has_api_key = bool((self.api_key or "").strip())
+
+        if llm_mode in ("offline", "ollama") or not has_api_key:
+            ollama_resp = self._query_ollama(prompt, messages, stream=False)
+            if ollama_resp:
+                if effective_cache:
+                    self.response_cache[prompt] = ollama_resp
+                return ollama_resp
+            return self._offline_fallback(prompt, language_hint)
+
         payload = {
             "model": self.model,
             "messages": messages,
@@ -2305,10 +3094,7 @@ MULTILINGUAL INTELLIGENCE:
             payload["reasoning"] = {"effort": "none"}
 
         try:
-            models_to_try = [self.model] + [
-                m for m in ("openai/gpt-4o-mini", "meta-llama/llama-3.3-70b-instruct", "qwen/qwen3.8-flash", "openai/gpt-4.1-nano")
-                if m != self.model
-            ]
+            models_to_try = self._candidate_models()
             response = None
             for candidate_model in models_to_try:
                 payload["model"] = candidate_model
@@ -2319,14 +3105,21 @@ MULTILINGUAL INTELLIGENCE:
                 response = self.session.post(
                     self.api_url,
                     json=payload,
-                    timeout=self.config.get('ai_timeout', 12)
+                    timeout=(3.0, float(self.config.get('ai_timeout', 10)))
                 )
-                if response.status_code == 404:
-                    logger.warning(f"Model {candidate_model} returned 404 on OpenRouter; trying fallback...")
+                if response.status_code in (400, 402, 404, 429, 503):
+                    logger.warning(f"Model {candidate_model} returned HTTP {response.status_code} on OpenRouter; trying fallback...")
                     continue
                 if candidate_model != self.model:
                     self.model = candidate_model
                 break
+            if response is None:
+                raise RuntimeError("No AI model returned a valid response")
+            if response.status_code == 401 and has_api_key:
+                ollama_resp = self._query_ollama(prompt, messages, stream=False)
+                if ollama_resp:
+                    return ollama_resp
+                return "Sir, OpenRouter rejected your API key (401 Unauthorized). Please verify it in Settings or .env."
             response.raise_for_status()
             response.encoding = "utf-8"
 
@@ -2338,18 +3131,40 @@ MULTILINGUAL INTELLIGENCE:
                 self.response_cache[prompt] = ai_response
 
             return ai_response
-        except requests.Timeout:
-            return "That took a little too long — mind saying that again?"
         except Exception as e:
+            logger.warning(f"Online AI query failed ({e}); trying local Ollama offline fallback...")
+            ollama_resp = self._query_ollama(prompt, messages, stream=False)
+            if ollama_resp:
+                if effective_cache:
+                    self.response_cache[prompt] = ollama_resp
+                return ollama_resp
             logger.error(f"AI query error: {e}")
-            return "I'm having trouble connecting right now. Let's try that again in a second."
+            if not has_api_key:
+                return self._offline_fallback(prompt, language_hint)
+            return "I'm having trouble connecting right now. Say 'run diagnostics' to check API and network status, sir."
 
     def query_stream(self, prompt: str, language_hint: str = "auto", on_token=None, on_sentence=None, cancel_event: Optional[threading.Event] = None) -> str:
-        """Stream AI response token-by-token and emit complete sentences early for low-latency TTS."""
+        """Stream AI response token-by-token (online OpenRouter or offline Ollama) with early sentence emission."""
         messages = [{"role": "system", "content": self._build_system_prompt(language_hint)}]
         if self.conversation_context:
             messages.extend(self.conversation_context[-self.max_context * 2:])
         messages.append({"role": "user", "content": prompt})
+
+        llm_mode = str(self.config.get("llm_mode", "auto")).strip().lower()
+        has_api_key = bool((self.api_key or "").strip())
+
+        if llm_mode in ("offline", "ollama") or not has_api_key:
+            ollama_resp = self._query_ollama(
+                prompt,
+                messages,
+                stream=True,
+                on_token=on_token,
+                on_sentence=on_sentence,
+                cancel_event=cancel_event,
+            )
+            if ollama_resp:
+                return ollama_resp
+            return self._offline_fallback(prompt, language_hint)
 
         payload = {
             "model": self.model,
@@ -2364,10 +3179,7 @@ MULTILINGUAL INTELLIGENCE:
         full_text = []
         sentence_buf = ""
         try:
-            models_to_try = [self.model] + [
-                m for m in ("openai/gpt-4o-mini", "meta-llama/llama-3.3-70b-instruct", "qwen/qwen3.8-flash", "openai/gpt-4.1-nano")
-                if m != self.model
-            ]
+            models_to_try = self._candidate_models()
             for candidate_model in models_to_try:
                 payload["model"] = candidate_model
                 if "gemini-2.5" in candidate_model.lower():
@@ -2377,12 +3189,14 @@ MULTILINGUAL INTELLIGENCE:
                 with self.session.post(
                     self.api_url,
                     json=payload,
-                    timeout=self.config.get('ai_timeout', 12),
+                    timeout=(3.0, float(self.config.get('ai_timeout', 10))),
                     stream=True,
                 ) as resp:
-                    if resp.status_code == 404:
-                        logger.warning(f"Streaming model {candidate_model} returned 404; trying fallback...")
+                    if resp.status_code in (400, 402, 404, 429, 503):
+                        logger.warning(f"Streaming model {candidate_model} returned HTTP {resp.status_code}; trying fallback...")
                         continue
+                    if resp.status_code == 401 and (self.api_key or "").strip():
+                        return "Sir, OpenRouter rejected your API key (401 Unauthorized). Please verify it in Settings or .env."
                     if candidate_model != self.model:
                         self.model = candidate_model
                     resp.raise_for_status()
@@ -2410,7 +3224,7 @@ MULTILINGUAL INTELLIGENCE:
                         if on_token:
                             on_token(delta)
                         # Emit sentence early if we hit sentence boundary and have enough words
-                        if on_sentence and len(sentence_buf.strip()) >= 14 and re.search(r'[.!?।]\s*$', sentence_buf):
+                        if on_sentence and len(sentence_buf.strip()) >= 8 and re.search(r'[.!?।]\s*$', sentence_buf):
                             sent = sentence_buf.strip()
                             sentence_buf = ""
                             on_sentence(sent)
@@ -2436,7 +3250,9 @@ MULTILINGUAL INTELLIGENCE:
             "created by anthropic", "anthropic", "i am an ai assistant",
             "i don't have a name", "i'm not jarvis", "i am not jarvis",
             "openai", "chatgpt", "i don't have a creator",
-            "trained by", "developed by anthropic"
+            "trained by", "developed by anthropic",
+            "i am qwen", "my name is qwen", "created by alibaba", "alibaba cloud",
+            "developed by alibaba", "i am llama", "created by meta", "google gemini",
         ]
         
         response_lower = response.lower()
@@ -2482,8 +3298,11 @@ class SafetyLayer:
     
     def is_path_safe(self, path: str) -> bool:
         path_obj = Path(path).resolve()
+        path_norm = os.path.normcase(str(path_obj))
         for protected in self.protected_paths:
-            if str(path_obj).startswith(protected):
+            prot_obj = Path(protected).resolve()
+            prot_norm = os.path.normcase(str(prot_obj))
+            if path_norm == prot_norm or any(os.path.normcase(str(p)) == prot_norm for p in path_obj.parents):
                 return False
         return True
     
@@ -2534,19 +3353,65 @@ class ApplicationController:
             
             elif self.os_type == OSType.WINDOWS:
                 app_mappings = {
-                    'chrome': 'chrome.exe', 'firefox': 'firefox.exe',
-                    'edge': 'msedge.exe', 'notepad': 'notepad.exe',
-                    'calculator': 'calc.exe', 'paint': 'mspaint.exe',
-                    'vscode': 'code.exe', 'code': 'code.exe',
-                    'cmd': 'cmd.exe', 'powershell': 'powershell.exe',
+                    'chrome': 'chrome.exe', 'google chrome': 'chrome.exe', 'crome': 'chrome.exe',
+                    'firefox': 'firefox.exe', 'edge': 'msedge.exe', 'microsoft edge': 'msedge.exe',
+                    'opera': 'opera.exe', 'opera gx': 'opera.exe', 'browser': 'msedge.exe',
+                    'notepad': 'notepad.exe', 'calculator': 'calc.exe', 'calc': 'calc.exe',
+                    'paint': 'mspaint.exe', 'task manager': 'taskmgr.exe',
+                    'vscode': 'Code.exe', 'vs code': 'Code.exe', 'visual studio code': 'Code.exe', 'code': 'Code.exe',
+                    'cmd': 'cmd.exe', 'command prompt': 'cmd.exe',
+                    'powershell': 'powershell.exe', 'terminal': 'wt.exe',
+                    'files': 'explorer.exe', 'file explorer': 'explorer.exe', 'explorer': 'explorer.exe', 'finder': 'explorer.exe',
+                    'settings': 'ms-settings:', 'system settings': 'ms-settings:', 'system preferences': 'ms-settings:',
+                    'camera': 'microsoft.windows.camera:', 'photos': 'ms-photos:',
+                    'store': 'ms-windows-store:', 'calendar': 'outlookcal:',
+                    'whatsapp': 'whatsapp:', 'spotify': 'spotify:',
                     'excel': 'excel.exe', 'word': 'winword.exe',
                     'powerpoint': 'powerpnt.exe', 'outlook': 'outlook.exe',
-                    'teams': 'teams.exe', 'spotify': 'spotify.exe',
-                    'discord': 'discord.exe', 'slack': 'slack.exe'
+                    'teams': 'ms-teams:', 'discord': 'discord.exe', 'slack': 'slack.exe',
+                    'telegram': 'telegram.exe', 'zoom': 'zoom.exe',
                 }
                 app_lower = app_name.lower().strip()
-                actual_app = app_mappings.get(app_lower, app_name)
-                subprocess.Popen(actual_app, shell=True)
+                actual_app = app_mappings.get(app_lower, app_name.strip())
+
+                # Handle Windows URI protocols (ms-settings:, whatsapp:, spotify:, etc.)
+                if ':' in actual_app and not re.match(r'^[A-Za-z]:\\', actual_app):
+                    try:
+                        os.startfile(actual_app)
+                        self.context_memory.add_interaction(f"open {app_name}", actual_app)
+                        return f"Opening {app_name}, sir."
+                    except Exception:
+                        if app_lower == 'whatsapp':
+                            webbrowser.open('https://web.whatsapp.com')
+                            return "Opening WhatsApp Web, sir."
+
+                # Resolve common per-user / Program Files executables on Windows
+                resolved_exe = shutil.which(actual_app)
+                if not resolved_exe:
+                    local_app = Path(os.environ.get('LOCALAPPDATA', ''))
+                    prog_files = Path(os.environ.get('ProgramFiles', 'C:\\Program Files'))
+                    prog_x86 = Path(os.environ.get('ProgramFiles(x86)', 'C:\\Program Files (x86)'))
+                    candidate_paths = {
+                        'code.exe': [local_app / 'Programs' / 'Microsoft VS Code' / 'Code.exe', prog_files / 'Microsoft VS Code' / 'Code.exe'],
+                        'chrome.exe': [prog_files / 'Google' / 'Chrome' / 'Application' / 'chrome.exe', prog_x86 / 'Google' / 'Chrome' / 'Application' / 'chrome.exe', local_app / 'Google' / 'Chrome' / 'Application' / 'chrome.exe'],
+                        'msedge.exe': [prog_x86 / 'Microsoft' / 'Edge' / 'Application' / 'msedge.exe', prog_files / 'Microsoft' / 'Edge' / 'Application' / 'msedge.exe'],
+                        'opera.exe': [local_app / 'Programs' / ('Opera GX' if 'gx' in app_lower else 'Opera') / 'opera.exe'],
+                        'discord.exe': [local_app / 'Discord' / 'Update.exe'],
+                        'spotify.exe': [Path(os.environ.get('APPDATA', '')) / 'Spotify' / 'Spotify.exe'],
+                        'wt.exe': [local_app / 'Microsoft' / 'WindowsApps' / 'wt.exe'],
+                    }.get(actual_app.lower(), [])
+                    for cand in candidate_paths:
+                        if cand.exists():
+                            resolved_exe = str(cand)
+                            break
+
+                if resolved_exe:
+                    subprocess.Popen([resolved_exe], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                else:
+                    try:
+                        os.startfile(actual_app)
+                    except Exception:
+                        subprocess.Popen(['cmd', '/c', 'start', '', actual_app], shell=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 self.context_memory.add_interaction(f"open {app_name}", actual_app)
                 return f"Opening {actual_app}, sir."
             
@@ -2577,7 +3442,23 @@ class ApplicationController:
                 subprocess.run(['osascript', '-e', f'quit app "{app_name}"'], timeout=5)
                 return f"Closing {app_name}, sir."
             elif self.os_type == OSType.WINDOWS:
-                subprocess.run(f'taskkill /IM {app_name}.exe /F', shell=True, timeout=5)
+                close_mappings = {
+                    'chrome': 'chrome.exe', 'google chrome': 'chrome.exe',
+                    'edge': 'msedge.exe', 'firefox': 'firefox.exe',
+                    'opera': 'opera.exe', 'opera gx': 'opera.exe',
+                    'notepad': 'notepad.exe', 'calculator': 'CalculatorApp.exe',
+                    'vscode': 'Code.exe', 'vs code': 'Code.exe', 'code': 'Code.exe',
+                    'spotify': 'Spotify.exe', 'discord': 'Discord.exe',
+                    'slack': 'slack.exe', 'whatsapp': 'WhatsApp.exe',
+                    'excel': 'EXCEL.EXE', 'word': 'WINWORD.EXE', 'powerpoint': 'POWERPNT.EXE',
+                }
+                clean_name = app_name.strip()
+                exe_name = close_mappings.get(clean_name.lower(), clean_name)
+                if not exe_name.lower().endswith('.exe'):
+                    exe_name = f"{exe_name}.exe"
+                res = subprocess.run(['taskkill', '/IM', exe_name, '/F'], capture_output=True, text=True, timeout=5)
+                if res.returncode != 0 and clean_name.lower() == 'calculator':
+                    subprocess.run(['taskkill', '/IM', 'calc.exe', '/F'], capture_output=True, timeout=5)
                 return f"Closing {app_name}, sir."
             else:
                 subprocess.run(['pkill', app_name], timeout=5)
@@ -2625,7 +3506,24 @@ class ApplicationController:
                 subprocess.run(['open', '-a', app_name], check=True, timeout=5)
                 return f"Switched to {app_name}, sir."
             elif self.os_type == OSType.WINDOWS:
-                subprocess.run(['powershell', '-Command', f'(New-Object -ComObject WScript.Shell).AppActivate("{app_name}")'], timeout=5)
+                if WIN32_AVAILABLE:
+                    matches = []
+                    target_l = app_name.lower()
+                    def _enum_cb(hwnd, _):
+                        if win32gui.IsWindowVisible(hwnd):
+                            title = win32gui.GetWindowText(hwnd) or ""
+                            if target_l in title.lower():
+                                matches.append(hwnd)
+                    win32gui.EnumWindows(_enum_cb, None)
+                    if matches:
+                        hwnd = matches[0]
+                        win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+                        try:
+                            win32gui.SetForegroundWindow(hwnd)
+                        except Exception:
+                            pass
+                        return f"Switched to {app_name}, sir."
+                subprocess.run(['powershell', '-NoProfile', '-Command', f'(New-Object -ComObject WScript.Shell).AppActivate("{app_name}")'], capture_output=True, timeout=5)
                 return f"Switched to {app_name}, sir."
             else:
                 subprocess.run(['wmctrl', '-a', app_name], timeout=5)
@@ -2652,11 +3550,17 @@ class ApplicationController:
     def resize_window(self, width: int, height: int) -> str:
         """Resize the frontmost application window."""
         try:
+            if self.os_type == OSType.WINDOWS and WIN32_AVAILABLE:
+                hwnd = win32gui.GetForegroundWindow()
+                if hwnd:
+                    x, y, _, _ = win32gui.GetWindowRect(hwnd)
+                    win32gui.MoveWindow(hwnd, x, y, width, height, True)
+                    return f"Resized window to {width}x{height}, sir."
             if self.os_type == OSType.DARWIN:
-                script = f'tell application "System Events" to tell (first process whose frontmost is true) to set size of window 1 to {{{int(width)}, {int(height)}}}'
+                script = f'tell application "System Events" to tell (first process whose frontmost is true) to set size of window 1 to {{{width}, {height}}}'
                 subprocess.run(['osascript', '-e', script], capture_output=True, timeout=3)
                 return f"Resized window to {width}x{height}, sir."
-            return "Window resize is supported on macOS, sir."
+            return "Window resize requires pywin32 on Windows or macOS, sir."
         except Exception as e:
             logger.error(f"Resize error: {e}")
             return "Could not resize window, sir."
@@ -2664,11 +3568,17 @@ class ApplicationController:
     def move_window(self, x: int, y: int) -> str:
         """Move the frontmost application window."""
         try:
+            if self.os_type == OSType.WINDOWS and WIN32_AVAILABLE:
+                hwnd = win32gui.GetForegroundWindow()
+                if hwnd:
+                    x0, y0, x1, y1 = win32gui.GetWindowRect(hwnd)
+                    win32gui.MoveWindow(hwnd, x, y, max(100, x1 - x0), max(100, y1 - y0), True)
+                    return f"Moved window to ({x}, {y}), sir."
             if self.os_type == OSType.DARWIN:
-                script = f'tell application "System Events" to tell (first process whose frontmost is true) to set position of window 1 to {{{int(x)}, {int(y)}}}'
+                script = f'tell application "System Events" to tell (first process whose frontmost is true) to set position of window 1 to {{{x}, {y}}}'
                 subprocess.run(['osascript', '-e', script], capture_output=True, timeout=3)
                 return f"Moved window to ({x}, {y}), sir."
-            return "Window move is supported on macOS, sir."
+            return "Window move requires pywin32 on Windows or macOS, sir."
         except Exception as e:
             logger.error(f"Move window error: {e}")
             return "Could not move window, sir."
@@ -2706,7 +3616,7 @@ class ApplicationController:
     def scroll(self, clicks: int = -5) -> str:
         """Scroll up (positive) or down (negative)."""
         try:
-            pyautogui.scroll(int(clicks))
+            pyautogui.scroll(clicks)
             return "Scrolled, sir."
         except Exception as e:
             logger.error(f"Scroll error: {e}")
@@ -2731,6 +3641,11 @@ class WhatsAppController:
         try:
             if self.os_type == "Darwin":
                 subprocess.Popen(['open', '-a', 'WhatsApp'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            elif self.os_type == "Windows":
+                try:
+                    os.startfile("whatsapp:")
+                except Exception:
+                    webbrowser.open('https://web.whatsapp.com')
             else:
                 webbrowser.open('https://web.whatsapp.com')
             return "WhatsApp opened. Please ensure you're logged in, sir."
@@ -2738,32 +3653,359 @@ class WhatsAppController:
             logger.error(f"WhatsApp open error: {e}")
             return "Could not open WhatsApp."
     
+    @staticmethod
+    def _paste_or_type(text: str, interval: float = 0.03):
+        """Paste text via clipboard for Unicode/speed reliability, falling back to pyautogui.write."""
+        try:
+            import pyperclip
+            pyperclip.copy(text)
+            time.sleep(0.08)
+            if platform.system() == "Darwin":
+                pyautogui.hotkey('command', 'v')
+            else:
+                pyautogui.hotkey('ctrl', 'v')
+            return
+        except Exception:
+            pass
+        pyautogui.write(text, interval=interval)
+
+    def _windows_open_whatsapp_chat(self, contact: str) -> bool:
+        """Open WhatsApp Desktop on Windows, focus window, search contact, and enter its chat."""
+        try:
+            os.startfile("whatsapp:")
+        except Exception:
+            webbrowser.open('https://web.whatsapp.com')
+        time.sleep(1.5)
+
+        if WIN32_AVAILABLE:
+            try:
+                def _enum_cb(hwnd, results):
+                    if win32gui.IsWindowVisible(hwnd):
+                        title = win32gui.GetWindowText(hwnd) or ""
+                        if "whatsapp" in title.lower():
+                            results.append(hwnd)
+                wins: List[int] = []
+                win32gui.EnumWindows(_enum_cb, wins)
+                if wins:
+                    win32gui.ShowWindow(wins[0], win32con.SW_RESTORE)
+                    win32gui.SetForegroundWindow(wins[0])
+                    time.sleep(0.35)
+            except Exception:
+                pass
+
+        pyautogui.hotkey('ctrl', 'f')
+        time.sleep(0.35)
+        pyautogui.hotkey('ctrl', 'a')
+        pyautogui.press('backspace')
+        self._paste_or_type(contact, interval=0.04)
+        time.sleep(1.0)
+        # Select the top matching contact from search results before opening the chat
+        pyautogui.press('down')
+        time.sleep(0.2)
+        pyautogui.press('enter')
+        time.sleep(0.7)
+        return True
+
+    def _windows_click_whatsapp_call_button(self, video: bool = False) -> bool:
+        """Attempt to click the Voice/Video Call button in Windows WhatsApp via UI Automation."""
+        targets = (
+            "'Video call','Video Call','Start video call'"
+            if video
+            else "'Voice call','Voice Call','Audio call','Audio Call'"
+        )
+        ps_script = f"""
+Add-Type -AssemblyName UIAutomationClient
+$root = [System.Windows.Automation.AutomationElement]::RootElement
+$procs = Get-Process -Name "*WhatsApp*" -ErrorAction SilentlyContinue
+foreach ($p in $procs) {{
+    if ($p.MainWindowHandle -eq 0) {{ continue }}
+    $win = [System.Windows.Automation.AutomationElement]::FromHandle($p.MainWindowHandle)
+    $cond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)
+    $btns = $win.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)
+    $names = @({targets})
+    foreach ($b in $btns) {{
+        $n = $b.Current.Name
+        foreach ($t in $names) {{
+            if ($n -like "*$t*") {{
+                $inv = $b.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+                $inv.Invoke()
+                Write-Output "CLICKED:$n"
+                exit 0
+            }}
+        }}
+    }}
+}}
+exit 1
+"""
+        try:
+            res = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", ps_script],
+                capture_output=True,
+                text=True,
+                timeout=6,
+            )
+            return res.returncode == 0 and "CLICKED:" in (res.stdout or "")
+        except Exception:
+            return False
+
+    def _windows_whatsapp_uia_action(self, action: str, contact: str, message: str = "", video: bool = False) -> bool:
+        """Automate Windows 11 WebView2 WhatsApp Desktop (Chrome_WidgetWin_1) via UI Automation."""
+        import base64
+
+        contact_b64 = base64.b64encode((contact or "").encode("utf-8")).decode("ascii")
+        msg_b64 = base64.b64encode((message or "").encode("utf-8")).decode("ascii")
+        video_flag = "$true" if video else "$false"
+
+        ps_script = f"""
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class Win32Helper {{
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
+    [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, int dx, int dy, uint dwData, int dwExtraInfo);
+    [DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+    public static void ForceForeground(IntPtr hWnd) {{
+        if (hWnd == IntPtr.Zero) return;
+        keybd_event(0x12, 0, 0, UIntPtr.Zero); // Alt down
+        keybd_event(0x12, 0, 2, UIntPtr.Zero); // Alt up
+        ShowWindow(hWnd, 9);
+        SetForegroundWindow(hWnd);
+    }}
+    public static void ClickAt(int x, int y) {{
+        SetCursorPos(x, y);
+        System.Threading.Thread.Sleep(70);
+        mouse_event(0x0002, 0, 0, 0, 0);
+        mouse_event(0x0004, 0, 0, 0, 0);
+    }}
+}}
+"@
+
+$contact = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String("{contact_b64}"))
+$msgText = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String("{msg_b64}"))
+$action = "{action}"
+$isVideo = {video_flag}
+
+function Find-WhatsAppWindows {{
+    $root = [System.Windows.Automation.AutomationElement]::RootElement
+    $wins = $root.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition)
+    $outer = $null
+    $web = $null
+    foreach ($w in $wins) {{
+        if ($w.Current.Name -match "WhatsApp") {{
+            if ($w.Current.ClassName -eq "WinUIDesktopWin32WindowClass") {{ $outer = $w }}
+            elseif ($w.Current.ClassName -eq "Chrome_WidgetWin_1") {{ $web = $w }}
+        }}
+    }}
+    return @($outer, $web)
+}}
+
+$pair = Find-WhatsAppWindows
+if ($pair[1] -eq $null) {{
+    Start-Process "whatsapp:"
+    for ($i = 0; $i -lt 12; $i++) {{
+        Start-Sleep -Milliseconds 500
+        $pair = Find-WhatsAppWindows
+        if ($pair[1] -ne $null) {{ break }}
+    }}
+}}
+$outerWin = $pair[0]
+$targetWin = $pair[1]
+if ($targetWin -eq $null) {{ exit 1 }}
+
+if ($outerWin -ne $null) {{
+    [Win32Helper]::ForceForeground([IntPtr]$outerWin.Current.NativeWindowHandle)
+    Start-Sleep -Milliseconds 200
+}}
+[Win32Helper]::ForceForeground([IntPtr]$targetWin.Current.NativeWindowHandle)
+Start-Sleep -Milliseconds 300
+
+$winRect = $targetWin.Current.BoundingRectangle
+$editCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Edit)
+
+# 1. Click Search box directly if visible, else Ctrl+F
+$edits = $targetWin.FindAll([System.Windows.Automation.TreeScope]::Descendants, $editCond)
+$searchBox = $null
+foreach ($ed in $edits) {{
+    if ($ed.Current.Name -match "Search") {{ $searchBox = $ed; break }}
+}}
+if ($searchBox -ne $null) {{
+    $sr = $searchBox.Current.BoundingRectangle
+    [Win32Helper]::ClickAt([int]($sr.X + $sr.Width / 2), [int]($sr.Y + $sr.Height / 2))
+    Start-Sleep -Milliseconds 200
+}} else {{
+    [System.Windows.Forms.SendKeys]::SendWait("^f")
+    Start-Sleep -Milliseconds 300
+}}
+
+[System.Windows.Forms.Clipboard]::SetText($contact)
+[System.Windows.Forms.SendKeys]::SendWait("^a")
+[System.Windows.Forms.SendKeys]::SendWait("{{BACKSPACE}}")
+Start-Sleep -Milliseconds 120
+[System.Windows.Forms.SendKeys]::SendWait("^v")
+Start-Sleep -Milliseconds 1200
+
+# 2. Click matching contact row below the search box & filter chips (Y > searchBottom + 60)
+$searchBottom = if ($searchBox -ne $null) {{ $searchBox.Current.BoundingRectangle.Bottom }} else {{ $winRect.Y + 240 }}
+$clickedChat = $false
+$allEls = $targetWin.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+foreach ($el in $allEls) {{
+    if ($el.Current.ControlType -eq [System.Windows.Automation.ControlType]::Edit) {{ continue }}
+    $nm = $el.Current.Name
+    if ([string]::IsNullOrWhiteSpace($nm)) {{ continue }}
+    if ($nm -match "^(All|Unread|Favorites|Groups|More lists|Chat filters|Chats|Contacts)$") {{ continue }}
+    if ($nm.IndexOf($contact, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {{
+        $r = $el.Current.BoundingRectangle
+        if ($r.Width -gt 35 -and $r.Height -gt 12 -and $r.Height -lt 120 -and $r.X -ge $winRect.X -and $r.X -lt ($winRect.X + $winRect.Width * 0.48) -and $r.Y -gt ($searchBottom + 60)) {{
+            [Win32Helper]::ClickAt([int]($r.X + $r.Width / 2), [int]($r.Y + $r.Height / 2))
+            $clickedChat = $true
+            break
+        }}
+    }}
+}}
+if (-not $clickedChat) {{
+    if ($searchBox -ne $null) {{
+        $sr = $searchBox.Current.BoundingRectangle
+        # First chat result row sits below Chat filters (~searchBottom + 105)
+        [Win32Helper]::ClickAt([int]($sr.X + 80), [int]($sr.Bottom + 105))
+    }} else {{
+        [System.Windows.Forms.SendKeys]::SendWait("{{DOWN}}")
+        Start-Sleep -Milliseconds 150
+        [System.Windows.Forms.SendKeys]::SendWait("{{ENTER}}")
+    }}
+}}
+Start-Sleep -Milliseconds 900
+
+if ($action -eq "message") {{
+    $edits = $targetWin.FindAll([System.Windows.Automation.TreeScope]::Descendants, $editCond)
+    $msgBox = $null
+    foreach ($ed in $edits) {{
+        if ($ed.Current.Name -match "Search") {{ continue }}
+        $er = $ed.Current.BoundingRectangle
+        if ($er.Width -gt 80 -and $er.X -gt ($winRect.X + $winRect.Width * 0.25) -and $er.Y -gt ($winRect.Y + $winRect.Height * 0.45)) {{
+            $msgBox = $ed
+            break
+        }}
+    }}
+    if ($msgBox -ne $null) {{
+        $mr = $msgBox.Current.BoundingRectangle
+        [Win32Helper]::ClickAt([int]($mr.X + $mr.Width / 2), [int]($mr.Y + $mr.Height / 2))
+        Start-Sleep -Milliseconds 200
+    }}
+    [System.Windows.Forms.Clipboard]::SetText($msgText)
+    [System.Windows.Forms.SendKeys]::SendWait("^v")
+    Start-Sleep -Milliseconds 250
+    [System.Windows.Forms.SendKeys]::SendWait("{{ENTER}}")
+    Write-Output "SENT_MESSAGE"
+    exit 0
+}}
+
+if ($action -eq "call") {{
+    function Click-CallControl($targets) {{
+        $btnCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)
+        $miCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::MenuItem)
+        $orCond = New-Object System.Windows.Automation.OrCondition($btnCond, $miCond)
+        $controls = $targetWin.FindAll([System.Windows.Automation.TreeScope]::Descendants, $orCond)
+        foreach ($t in $targets) {{
+            foreach ($c in $controls) {{
+                $cn = $c.Current.Name
+                if ([string]::IsNullOrWhiteSpace($cn)) {{ continue }}
+                if ($cn.IndexOf($t, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {{
+                    $cr = $c.Current.BoundingRectangle
+                    # Ignore left sidebar 'Calls' tab (X < winLeft + 100)
+                    if ($cr.Width -gt 10 -and $cr.Height -gt 10 -and $cr.X -gt ($winRect.X + 120)) {{
+                        [Win32Helper]::ClickAt([int]($cr.X + $cr.Width / 2), [int]($cr.Y + $cr.Height / 2))
+                        return $cn
+                    }}
+                }}
+            }}
+        }}
+        return $null
+    }}
+
+    $directTargets = if ($isVideo) {{ @("Video call", "Start video call") }} else {{ @("Voice call", "Audio call", "Start voice call") }}
+    $hit = Click-CallControl $directTargets
+    if ($hit -eq $null) {{
+        # Newer WhatsApp WebView2 has a unified 'Call' dropdown button in the top-right chat header
+        $menuHit = Click-CallControl @("Call")
+        if ($menuHit -ne $null) {{
+            Start-Sleep -Milliseconds 500
+            $hit = Click-CallControl $directTargets
+        }}
+    }}
+    if ($hit -ne $null) {{
+        Write-Output "CLICKED_CALL:$hit"
+        exit 0
+    }}
+    if ($isVideo) {{ [System.Windows.Forms.SendKeys]::SendWait("^+v") }} else {{ [System.Windows.Forms.SendKeys]::SendWait("^+c") }}
+    Write-Output "FALLBACK_CALL"
+    exit 0
+}}
+exit 0
+"""
+        try:
+            res = subprocess.run(
+                ["powershell", "-NoProfile", "-STA", "-Command", ps_script],
+                capture_output=True,
+                text=True,
+                timeout=22,
+            )
+            out = (res.stdout or "").strip()
+            logger.info(f"Windows WhatsApp UIA ({action}) result: {out} rc={res.returncode}")
+            return res.returncode == 0
+        except Exception as e:
+            logger.warning(f"Windows WhatsApp UIA error: {e}")
+            return False
+
     @safe_execution
     def send_message(self, contact: str, message: str) -> str:
-        """Send WhatsApp message using non-blocking UI automation."""
+        """Send WhatsApp message using reliable chat selection and clipboard/UI automation."""
+        clean_contact = self._clean_contact_name(contact) or contact.strip()
+        clean_msg = (message or "").strip()
+        if not clean_contact or not clean_msg:
+            return "Please provide both contact name and message, sir."
+
         def _bg_send():
             try:
-                if self.os_type == "Darwin":
+                if self.os_type == "Windows":
+                    if self._windows_whatsapp_uia_action("message", clean_contact, message=clean_msg):
+                        return
+                    self._windows_open_whatsapp_chat(clean_contact)
+                elif self.os_type == "Darwin":
                     subprocess.Popen(['open', '-a', 'WhatsApp'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                    time.sleep(0.8)
+                    time.sleep(0.9)
                     pyautogui.hotkey('command', 'f')
+                    time.sleep(0.35)
+                    self._paste_or_type(clean_contact, interval=0.04)
+                    time.sleep(0.8)
+                    pyautogui.press('down')
+                    time.sleep(0.2)
+                    pyautogui.press('enter')
+                    time.sleep(0.5)
                 else:
                     pyautogui.hotkey('alt', 'tab')
                     time.sleep(0.6)
                     pyautogui.hotkey('ctrl', 'f')
-                time.sleep(0.35)
-                pyautogui.write(contact, interval=0.04)
-                time.sleep(0.6)
+                    time.sleep(0.35)
+                    self._paste_or_type(clean_contact, interval=0.04)
+                    time.sleep(0.8)
+                    pyautogui.press('down')
+                    time.sleep(0.2)
+                    pyautogui.press('enter')
+                    time.sleep(0.5)
+
+                self._paste_or_type(clean_msg, interval=0.03)
+                time.sleep(0.3)
                 pyautogui.press('enter')
-                time.sleep(0.4)
-                pyautogui.write(message, interval=0.03)
-                time.sleep(0.25)
-                pyautogui.press('enter')
+                logger.info(f"WhatsApp message sent to {clean_contact}")
             except Exception as e:
                 logger.error(f"WhatsApp send error: {e}")
 
         threading.Thread(target=_bg_send, daemon=True).start()
-        return f"Sending message to {contact}, sir."
+        return f"Sending WhatsApp message to {clean_contact}, sir."
     
     @staticmethod
     def _clean_contact_name(contact: str) -> str:
@@ -2893,38 +4135,14 @@ class WhatsAppController:
 
     @safe_execution
     def make_call(self, contact: str, video: bool = False) -> str:
-        """Make WhatsApp voice or video call without blocking voice response."""
         """Make WhatsApp voice or video call with contact validation and UI verification."""
         clean_contact = self._clean_contact_name(contact)
         if not clean_contact or clean_contact.lower() in ('someone', 'anyone', 'friend', 'my friend', 'person', 'him', 'her'):
             return "Which contact would you like me to call on WhatsApp, sir?"
 
         call_type = "video" if video else "voice"
-        self.active_call = {'contact': contact, 'type': call_type, 'status': 'calling'}
-        self.data_manager.log_call(call_type, contact, 'initiated')
         self.active_call = {'contact': clean_contact, 'type': call_type, 'status': 'initiating'}
 
-        def _bg_call():
-            try:
-                if self.os_type == "Darwin":
-                    subprocess.Popen(['open', '-a', 'WhatsApp'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                    time.sleep(1.0)
-                    pyautogui.hotkey('command', 'f')
-                else:
-                    webbrowser.open('https://web.whatsapp.com')
-                    time.sleep(1.5)
-                    pyautogui.hotkey('ctrl', 'f')
-                time.sleep(0.35)
-                pyautogui.write(contact, interval=0.04)
-                time.sleep(0.7)
-                pyautogui.press('enter')
-                time.sleep(0.5)
-                if video:
-                    pyautogui.hotkey('command', 'shift', 'v') if self.os_type == "Darwin" else pyautogui.hotkey('ctrl', 'shift', 'v')
-                else:
-                    pyautogui.hotkey('command', 'shift', 'c') if self.os_type == "Darwin" else pyautogui.hotkey('ctrl', 'shift', 'c')
-            except Exception as e:
-                logger.error(f"WhatsApp call error: {e}")
         if self.os_type == "Darwin":
             status, msg = self._macos_whatsapp_call_ui(clean_contact, video=video)
             if status == 'not_installed':
@@ -2939,7 +4157,59 @@ class WhatsAppController:
             self.data_manager.log_call(call_type, clean_contact, status)
             return msg
 
-        # Non-macOS fallback
+        if self.os_type == "Windows":
+            # Optional Twilio VOIP fallback if a phone number is passed and Twilio is configured
+            tw_sid = (self.config.get('twilio_account_sid', '') or os.environ.get('TWILIO_ACCOUNT_SID', '')).strip()
+            tw_tok = (self.config.get('twilio_auth_token', '') or os.environ.get('TWILIO_AUTH_TOKEN', '')).strip()
+            tw_from = (self.config.get('twilio_from_number', '') or os.environ.get('TWILIO_FROM_NUMBER', '')).strip()
+            if tw_sid and tw_tok and tw_from and re.match(r'^\+?\d{7,15}$', re.sub(r'[\s\-()]', '', clean_contact)):
+                to_num = re.sub(r'[\s\-()]', '', clean_contact)
+                try:
+                    resp = requests.post(
+                        f"https://api.twilio.com/2010-04-01/Accounts/{tw_sid}/Calls.json",
+                        auth=(tw_sid, tw_tok),
+                        data={
+                            "To": to_num,
+                            "From": tw_from,
+                            "Twiml": "<Response><Say>Hello, this is JARVIS calling on behalf of my user.</Say></Response>",
+                        },
+                        timeout=8,
+                    )
+                    if resp.status_code in (200, 201):
+                        self.active_call['status'] = 'twilio_ringing'
+                        self.data_manager.log_call(call_type, clean_contact, 'twilio_ringing')
+                        return f"Placing VOIP call to {clean_contact} via Twilio, sir."
+                except Exception as exc:
+                    logger.warning(f"Twilio VOIP fallback to WhatsApp ({exc})")
+
+            # Try Windows WhatsApp Desktop app first via UIA/protocol, else WhatsApp Web
+            opened_desktop = False
+            try:
+                local_pkgs = Path(os.environ.get('LOCALAPPDATA', '')) / 'Packages'
+                if local_pkgs.exists() and any(local_pkgs.glob('*WhatsApp*')):
+                    opened_desktop = True
+            except Exception:
+                opened_desktop = False
+
+            if opened_desktop:
+                def _win_call_ui():
+                    try:
+                        if not self._windows_whatsapp_uia_action("call", clean_contact, video=video):
+                            self._windows_open_whatsapp_chat(clean_contact)
+                            if not self._windows_click_whatsapp_call_button(video=video):
+                                if video:
+                                    pyautogui.hotkey('ctrl', 'shift', 'v')
+                                else:
+                                    pyautogui.hotkey('ctrl', 'shift', 'c')
+                    except Exception as exc:
+                        logger.debug(f"Windows WhatsApp call automation error: {exc}")
+
+                threading.Thread(target=_win_call_ui, daemon=True).start()
+                self.active_call['status'] = 'desktop_initiated'
+                self.data_manager.log_call(call_type, clean_contact, 'desktop_initiated')
+                return f"Opening WhatsApp Desktop to start a {call_type} call with {clean_contact}, sir."
+
+        # Non-macOS / WhatsApp Web fallback
         self.data_manager.log_call(call_type, clean_contact, 'web_opened')
         webbrowser.open('https://web.whatsapp.com')
         return f"Opened WhatsApp Web for {clean_contact} ({call_type} call), sir. Please complete the call in the browser."
@@ -3120,9 +4390,11 @@ class WebAutomation:
                     a = item.select_one('a.result__a')
                     snip = item.select_one('.result__snippet')
                     if a:
+                        href = a.get('href', '')
+                        url_val = href[0] if isinstance(href, list) and href else (str(href) if href else '')
                         results.append({
                             'title': a.get_text(strip=True),
-                            'url': a.get('href', ''),
+                            'url': url_val,
                             'snippet': snip.get_text(strip=True) if snip else '',
                         })
         except Exception as e:
@@ -3154,13 +4426,14 @@ class VSCodeController:
         self.output_dir.mkdir(exist_ok=True)
     
     @safe_execution
-    def create_file(self, filename: str, language: str = None) -> Tuple[Path, str]:
+    def create_file(self, filename: str, language: Optional[str] = None) -> Tuple[Path, str]:
         """Create code file"""
         if not language:
             ext = Path(filename).suffix.lower()
             lang_map = {
-                '.py': 'python', '.js': 'javascript', '.java': 'java',
-                '.cpp': 'cpp', '.c': 'c', '.html': 'html', '.css': 'css'
+                '.py': 'python', '.js': 'javascript', '.ts': 'typescript',
+                '.java': 'java', '.cpp': 'cpp', '.c': 'c',
+                '.html': 'html', '.css': 'css', '.sql': 'sql', '.json': 'json'
             }
             language = lang_map.get(ext, 'python')
         
@@ -3175,8 +4448,8 @@ class VSCodeController:
     def _get_extension(self, language: str) -> str:
         """Get file extension for language"""
         extensions = {
-            'python': '.py', 'javascript': '.js', 'java': '.java',
-            'cpp': '.cpp', 'c': '.c', 'html': '.html', 'css': '.css'
+            'python': '.py', 'javascript': '.js', 'typescript': '.ts', 'java': '.java',
+            'cpp': '.cpp', 'c': '.c', 'html': '.html', 'css': '.css', 'sql': '.sql', 'json': '.json'
         }
         return extensions.get(language.lower(), '.txt')
     
@@ -3184,7 +4457,7 @@ class VSCodeController:
     def write_code(self, filepath: Path, code: str) -> str:
         """Write code to file"""
         try:
-            with open(filepath, 'w') as f:
+            with open(filepath, 'w', encoding='utf-8') as f:
                 f.write(code)
             return f"Code written to {filepath.name}, sir."
         except Exception as e:
@@ -3196,10 +4469,22 @@ class VSCodeController:
         """Open file in VS Code"""
         try:
             vscode_path = (self.config.get('vscode_path', '') or '').strip()
+            code_cmd = shutil.which('code')
             if vscode_path and Path(vscode_path).exists():
                 subprocess.Popen([vscode_path, str(filepath)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            elif shutil.which('code'):
-                subprocess.Popen(['code', str(filepath)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            elif platform.system() == 'Windows':
+                local_code = Path(os.environ.get('LOCALAPPDATA', '')) / 'Programs' / 'Microsoft VS Code' / 'Code.exe'
+                prog_code = Path(os.environ.get('ProgramFiles', 'C:\\Program Files')) / 'Microsoft VS Code' / 'Code.exe'
+                if local_code.exists():
+                    subprocess.Popen([str(local_code), str(filepath)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                elif prog_code.exists():
+                    subprocess.Popen([str(prog_code), str(filepath)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                elif code_cmd:
+                    subprocess.Popen([code_cmd, str(filepath)], shell=code_cmd.lower().endswith(('.cmd', '.bat')), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                else:
+                    return "Could not find VS Code executable."
+            elif code_cmd:
+                subprocess.Popen([code_cmd, str(filepath)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             elif platform.system() == 'Darwin':
                 subprocess.Popen(['open', '-a', 'Visual Studio Code', str(filepath)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             else:
@@ -3247,24 +4532,65 @@ class VSCodeController:
             logger.error(f"Run program error: {e}")
             return f"Error running program: {str(e)}"
     
+    @staticmethod
+    def verify_syntax(code: str, language: str = 'python') -> Tuple[bool, str]:
+        """Self-test generated code syntax before writing or executing."""
+        lang = (language or 'python').lower()
+        if not (code or '').strip():
+            return False, "Empty code output"
+        if lang == 'python':
+            try:
+                ast.parse(code)
+                return True, "OK"
+            except SyntaxError as exc:
+                return False, f"Python syntax error at line {exc.lineno}: {exc.msg}"
+        if lang == 'json':
+            try:
+                json.loads(code)
+                return True, "OK"
+            except json.JSONDecodeError as exc:
+                return False, f"JSON syntax error: {exc}"
+        if lang in ('javascript', 'css', 'java', 'cpp', 'c', 'typescript'):
+            if code.count('{') != code.count('}'):
+                return False, "Unbalanced curly braces"
+        if lang == 'html' and '<' not in code:
+            return False, "Missing HTML tags"
+        return True, "OK"
+
     @safe_execution
     def generate_code(self, ai: AIInterface, task: str, language: str = 'python') -> str:
-        """Generate code using AI"""
+        """Generate code using AI with mobile-first web support and syntax self-testing."""
+        extra_guidance = (
+            "\n- Use modern, mobile-first, responsive layout with clean semantic HTML5/CSS3."
+            if language.lower() in ('html', 'css', 'javascript')
+            else ""
+        )
         prompt = f"""Generate {language} code for: {task}
 
 Requirements:
-- Complete, working code
-- Include comments
-- Handle errors
-- Keep it simple
+- Complete, working, well-documented code
+- Include clear comments and docstrings
+- Handle errors cleanly{extra_guidance}
 
 Output ONLY the code, no explanations."""
-        
+
         code = ai.query(prompt)
         code = re.sub(r'```\w*\n', '', code)
-        code = re.sub(r'```', '', code)
-        
-        return code.strip()
+        code = re.sub(r'```', '', code).strip()
+
+        if code and not code.startswith(("Sir, OpenRouter AI", "I'm having trouble connecting", "That took a little too long")):
+            ok, err = self.verify_syntax(code, language)
+            if not ok:
+                repair_prompt = (
+                    f"Fix the following {language} syntax issue ({err}) and output ONLY the corrected code:\n\n{code}"
+                )
+                repaired = ai.query(repair_prompt, use_cache=False)
+                repaired = re.sub(r'```\w*\n', '', repaired)
+                repaired = re.sub(r'```', '', repaired).strip()
+                if repaired and self.verify_syntax(repaired, language)[0]:
+                    code = repaired
+
+        return code
 
     @safe_execution
     def write_code_with_backup(self, filepath: Path, code: str) -> str:
@@ -3322,7 +4648,7 @@ Output ONLY the code, no explanations."""
         if not clean_pkgs:
             return "No valid package names provided, sir."
         target_dir = Path(project_dir or getattr(self, 'active_project', None) or self.output_dir)
-        venv_py = target_dir / ".venv" / "bin" / "python"
+        venv_py = target_dir / ".venv" / ("Scripts" if os.name == "nt" else "bin") / ("python.exe" if os.name == "nt" else "python")
         py_bin = str(venv_py) if venv_py.exists() else _sys.executable
         res = subprocess.run([py_bin, "-m", "pip", "install", *clean_pkgs], capture_output=True, text=True, timeout=120)
         if res.returncode == 0:
@@ -3431,7 +4757,7 @@ class FileManager:
         
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(content)
+            path.write_text(content, encoding='utf-8')
             return f"File created: {path.name}, sir."
         except Exception as e:
             logger.error(f"Create file error: {e}")
@@ -3580,23 +4906,38 @@ class SystemController:
     @safe_execution
     def set_system_volume(self, percent: int) -> str:
         """Set system output volume (0-100)."""
-        level = max(0, min(100, int(percent)))
+        level = max(0, min(100, percent))
         if self.os_type == OSType.DARWIN:
             subprocess.run(['osascript', '-e', f'set volume output volume {level}'], capture_output=True, timeout=3)
+            return f"System volume set to {level}%, sir."
+        if self.os_type == OSType.WINDOWS:
+            # Windows volume steps: 50 steps down resets to 0%, each volumeup step is +2%
+            for _ in range(50):
+                pyautogui.press('volumedown')
+            for _ in range(level // 2):
+                pyautogui.press('volumeup')
             return f"System volume set to {level}%, sir."
         return f"System volume target: {level}%, sir."
 
     @safe_execution
     def take_screenshot(self, save_to_desktop: bool = True) -> str:
-        """Take screenshot and save to Desktop (with native macOS screencapture fallback)."""
-        desktop = Path.home() / "Desktop"
+        """Take screenshot and save to Desktop (with OneDrive Desktop and macOS fallbacks)."""
+        desktop_candidates = [Path.home() / "Desktop", Path.home() / "OneDrive" / "Desktop"]
+        desktop = next((d for d in desktop_candidates if d.exists()), desktop_candidates[0])
         target_dir = desktop if (save_to_desktop and desktop.exists()) else Path.cwd()
         filepath = target_dir / f"JARVIS_Screenshot_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png"
         if self.os_type == OSType.DARWIN and shutil.which('screencapture'):
             res = subprocess.run(['screencapture', '-x', str(filepath)], capture_output=True, timeout=5)
             if res.returncode == 0 and filepath.exists():
                 return f"Screenshot saved to {filepath}, sir."
-        screenshot = pyautogui.screenshot()
+        try:
+            screenshot = pyautogui.screenshot()
+        except Exception:
+            try:
+                from PIL import ImageGrab
+                screenshot = ImageGrab.grab(all_screens=True)
+            except Exception:
+                return "Could not capture screenshot right now (no active display or screen locked), sir."
         screenshot.save(str(filepath))
         return f"Screenshot saved to {filepath}, sir."
 
@@ -3713,7 +5054,12 @@ Disk: {disk.percent}% ({disk.used / (1024**3):.1f}GB / {disk.total / (1024**3):.
             battery = psutil.sensors_battery()
             if battery:
                 status = "charging" if battery.power_plugged else "discharging"
-                time_left = f"{battery.secsleft // 3600}h {(battery.secsleft % 3600) // 60}m" if battery.secsleft > 0 else "calculating"
+                secs = battery.secsleft
+                if isinstance(secs, (int, float)) and 0 < secs < 86400 * 7:
+                    secs_i = round(secs)
+                    time_left = f"{secs_i // 3600}h {(secs_i % 3600) // 60}m"
+                else:
+                    time_left = "calculating"
                 return f"Battery: {battery.percent}%, {status}. Time remaining: {time_left}, sir."
             return "No battery detected, sir."
         except Exception as e:
@@ -3731,42 +5077,75 @@ class WeatherService:
         self.api_key = config.get('weather_api_key')
         self.api_host = config.get('weather_api_host')
     
+    _WMO_CODES = {
+        0: "Clear sky", 1: "Mainly clear", 2: "Partly cloudy", 3: "Overcast",
+        45: "Foggy", 48: "Rime fog", 51: "Light drizzle", 53: "Drizzle", 55: "Dense drizzle",
+        61: "Light rain", 63: "Moderate rain", 65: "Heavy rain",
+        71: "Light snow", 73: "Snow", 75: "Heavy snow",
+        80: "Rain showers", 81: "Moderate showers", 82: "Violent showers",
+        95: "Thunderstorm", 96: "Thunderstorm with hail", 99: "Severe thunderstorm",
+    }
+
     @timed
     def get_weather(self, city: Optional[str] = None) -> str:
-        """Get weather information"""
-        if not self.api_key:
-            return "Weather API not configured, sir."
-        
+        """Get weather information (RapidAPI when configured, else free Open-Meteo fallback)."""
         try:
             if not city:
                 try:
-                    import geocoder
+                    import geocoder # type: ignore
                     g = geocoder.ip('me')
                     city = g.city if g.city else "Ludhiana"
                 except Exception:
                     city = "Ludhiana"
-            
-            url = f"https://{self.api_host}/current.json"
-            headers = {
-                "X-RapidAPI-Key": self.api_key,
-                "X-RapidAPI-Host": self.api_host
-            }
-            params = {"q": city}
-            
-            response = requests.get(url, headers=headers, params=params, timeout=5)
-            
-            if response.status_code == 200:
-                data = response.json()
-                location = data['location']['name']
-                temp_c = data['current']['temp_c']
-                condition = data['current']['condition']['text']
-                humidity = data['current']['humidity']
-                wind_kph = data['current']['wind_kph']
-                
-                return f"Weather in {location}: {temp_c}°C, {condition}. Humidity: {humidity}%. Wind: {wind_kph} km/h, sir."
-            
-            return "Could not fetch weather data, sir."
-        
+
+            if self.api_key:
+                url = f"https://{self.api_host}/current.json"
+                headers = {
+                    "X-RapidAPI-Key": self.api_key,
+                    "X-RapidAPI-Host": self.api_host
+                }
+                params = {"q": city}
+                response = requests.get(url, headers=headers, params=params, timeout=5)
+                if response.status_code == 200:
+                    data = response.json()
+                    location = data['location']['name']
+                    temp_c = data['current']['temp_c']
+                    condition = data['current']['condition']['text']
+                    humidity = data['current']['humidity']
+                    wind_kph = data['current']['wind_kph']
+                    return f"Weather in {location}: {temp_c}°C, {condition}. Humidity: {humidity}%. Wind: {wind_kph} km/h, sir."
+
+            # Free zero-key fallback via Open-Meteo
+            geo_resp = requests.get(
+                "https://geocoding-api.open-meteo.com/v1/search",
+                params={"name": city, "count": 1},
+                timeout=5,
+            )
+            if geo_resp.status_code == 200:
+                geo_hits = geo_resp.json().get("results") or []
+                if geo_hits:
+                    lat = geo_hits[0]["latitude"]
+                    lon = geo_hits[0]["longitude"]
+                    loc_name = geo_hits[0].get("name", city)
+                    w_resp = requests.get(
+                        "https://api.open-meteo.com/v1/forecast",
+                        params={
+                            "latitude": lat,
+                            "longitude": lon,
+                            "current": "temperature_2m,relative_humidity_2m,wind_speed_10m,weather_code",
+                        },
+                        timeout=5,
+                    )
+                    if w_resp.status_code == 200:
+                        cur = w_resp.json().get("current", {})
+                        temp_c = cur.get("temperature_2m")
+                        hum = cur.get("relative_humidity_2m")
+                        wind = cur.get("wind_speed_10m")
+                        cond = self._WMO_CODES.get(cur.get("weather_code"), "Clear/Cloudy")
+                        return f"Weather in {loc_name}: {temp_c}°C, {cond}. Humidity: {hum}%. Wind: {wind} km/h, sir."
+
+            return "Weather API not configured and fallback lookup failed, sir." if not self.api_key else "Could not fetch weather data, sir."
+
         except Exception as e:
             logger.error(f"Weather error: {e}")
             return "Weather service unavailable, sir."
@@ -3793,10 +5172,12 @@ class CommandProcessor:
             'close': self._handle_close_app,
             'minimize': self._handle_minimize,
             'maximize': self._handle_maximize,
-            'whatsapp': self._handle_whatsapp,
-            'send message': self._handle_whatsapp_message,
-            'call': self._handle_whatsapp_call,
             'video call': self._handle_whatsapp_video_call,
+            'send message': self._handle_whatsapp_message,
+            'message bhej': self._handle_whatsapp_message,
+            'message kar': self._handle_whatsapp_message,
+            'call': self._handle_whatsapp_call,
+            'whatsapp': self._handle_whatsapp,
             'accept call': self._handle_accept_call,
             'decline call': self._handle_decline_call,
             'reject call': self._handle_decline_call,
@@ -3823,6 +5204,20 @@ class CommandProcessor:
             'volume': self._handle_volume,
             'screenshot': self._handle_screenshot,
             'lock': self._handle_lock,
+            'band ho': self._handle_jarvis_exit,
+            'band hoja': self._handle_jarvis_exit,
+            'exit jarvis': self._handle_jarvis_exit,
+            'quit jarvis': self._handle_jarvis_exit,
+            'close jarvis': self._handle_jarvis_exit,
+            'turn yourself off': self._handle_jarvis_exit,
+            'bye jarvis': self._handle_jarvis_exit,
+            'mute jarvis': self._handle_voice_mute,
+            'mute yourself': self._handle_voice_mute,
+            'chup ho ja': self._handle_voice_mute,
+            'silent ho ja': self._handle_voice_mute,
+            'unmute jarvis': self._handle_voice_unmute,
+            'unmute yourself': self._handle_voice_unmute,
+            'bol sakte ho': self._handle_voice_unmute,
             'shutdown': self._handle_shutdown,
             'restart': self._handle_restart,
             'system': self._handle_system_info,
@@ -3841,6 +5236,13 @@ class CommandProcessor:
             'what is your name': self._handle_identity,
         }
     
+    def _handle_stop_music(self, cmd, cmd_lower):
+        return self.jarvis.music_controller.stop()
+
+    @staticmethod
+    def _extract_music_query(cmd: str) -> str:
+        return (cmd or "").strip()
+
     def _extract_after(self, text: str, *markers: str) -> Optional[str]:
         """Return text after the first case-insensitive marker, preserving original casing."""
         text_lower = text.lower()
@@ -4001,6 +5403,12 @@ class CommandProcessor:
         return self.jarvis.app_controller.maximize_window()
     
     def _handle_whatsapp(self, cmd, cmd_lower):
+        if re.search(r'\bvideo\s+call\b', cmd_lower):
+            return self._handle_whatsapp_video_call(cmd, cmd_lower)
+        if re.search(r'\bcall\b', cmd_lower):
+            return self._handle_whatsapp_call(cmd, cmd_lower)
+        if re.search(r'\b(message|msg|bhej|bhejo)\b', cmd_lower):
+            return self._handle_whatsapp_message(cmd, cmd_lower)
         return self.jarvis.whatsapp_controller.open_whatsapp()
     
     def _handle_whatsapp_message(self, cmd, cmd_lower):
@@ -4010,7 +5418,37 @@ class CommandProcessor:
             contact, message = contact.strip(), message.strip()
             if contact and message:
                 return self.jarvis.whatsapp_controller.send_message(contact, message)
-        return "Please use format: send message to [contact]: [message], sir."
+
+        # Hinglish: "Mom ko WhatsApp pe message bhej hello" / "Dad ko message kar I'm home"
+        m_hi = re.search(
+            r'(?:whatsapp\s+(?:pe|par)\s+)?(.+?)\s+ko\s+(?:whatsapp\s+(?:pe|par)\s+)?(?:message|msg)\s+(?:bhej|bhejo|send\s+kar|send\s+karo|kar|karo)\s+(.+)$',
+            cmd,
+            re.IGNORECASE,
+        )
+        if m_hi:
+            contact = re.sub(r'^(?:jarvis|bhai|hey|please)\s+', '', m_hi.group(1), flags=re.IGNORECASE).strip()
+            message = m_hi.group(2).strip()
+            if contact and message:
+                return self.jarvis.whatsapp_controller.send_message(contact, message)
+
+        # Natural spoken English: "send message to Mom saying I am coming" / "send whatsapp message to Dad hello"
+        m_en = re.search(
+            r'(?:send\s+(?:a\s+)?(?:whatsapp\s+)?message|message|whatsapp)\s+(?:to\s+)?([a-zA-Z0-9 ._+()-]+?)\s+(?:saying|that|message)\s+(.+)$',
+            cmd,
+            re.IGNORECASE,
+        )
+        if m_en:
+            contact, message = m_en.group(1).strip(), m_en.group(2).strip()
+            if contact and message:
+                return self.jarvis.whatsapp_controller.send_message(contact, message)
+
+        # Fallback: "send message to Mom hello" (first word after 'to' is contact, rest is message)
+        if after_to:
+            parts = after_to.strip().split(None, 1)
+            if len(parts) == 2 and parts[0] and parts[1]:
+                return self.jarvis.whatsapp_controller.send_message(parts[0].strip(), parts[1].strip())
+
+        return "Please say: send message to [contact] saying [message], sir."
     
     def _extract_whatsapp_contact(self, cmd: str, cmd_lower: str) -> str:
         """Extract contact name from English and Hinglish WhatsApp call commands."""
@@ -4116,12 +5554,12 @@ class CommandProcessor:
         if not task or len(task) < 4:
             return "Please specify what code you'd like me to write, sir."
         lang = 'python'
-        for candidate, ext in [('javascript', '.js'), ('html', '.html'), ('css', '.css'), ('java', '.java'), ('c++', '.cpp'), ('cpp', '.cpp')]:
+        for candidate, ext in [('javascript', '.js'), ('html', '.html'), ('css', '.css'), ('sql', '.sql'), ('java', '.java'), ('c++', '.cpp'), ('cpp', '.cpp')]:
             if candidate in cmd_lower:
                 lang = 'cpp' if candidate == 'c++' else candidate
                 break
         code = self.jarvis.vscode_controller.generate_code(self.jarvis.ai, task, language=lang)
-        if not code or code.startswith("I'm having trouble connecting") or code.startswith("That took a little too long"):
+        if not code or code.startswith(("I'm having trouble connecting", "That took a little too long", "Sir, OpenRouter AI")):
             return code or "Could not generate code right now, sir."
         # Strip markdown fences if the model wrapped the code
         fence_match = re.search(r'```(?:\w+)?\n([\s\S]*?)```', code or '')
@@ -4335,6 +5773,7 @@ class EnhancedCommandProcessor(CommandProcessor):
             'search music': self._handle_search_music,
             'trending music': self._handle_trending_music,
             'music history': self._handle_music_history,
+            'mute': self._handle_voice_mute,
             'unmute': self._handle_unmute,
             'switch to': self._handle_switch_app,
             'previous app': self._handle_previous_app,
@@ -4358,6 +5797,15 @@ class EnhancedCommandProcessor(CommandProcessor):
             'fast speech': self._handle_fast_speech,
             'change accent': self._handle_change_accent,
             'voice style': self._handle_voice_style,
+
+            # V2 Diagnostics & feedback loop
+            "it's not working": self._handle_diagnostics,
+            "its not working": self._handle_diagnostics,
+            "not working": self._handle_diagnostics,
+            "run diagnostics": self._handle_diagnostics,
+            "system diagnostics": self._handle_diagnostics,
+            "health check": self._handle_diagnostics,
+            "check apis": self._handle_diagnostics,
         })
     
     @staticmethod
@@ -4451,7 +5899,10 @@ class EnhancedCommandProcessor(CommandProcessor):
         if "to " in cmd_lower:
             try:
                 volume_str = cmd_lower.split("to ", 1)[1].strip()
-                volume = int(re.search(r'\d+', volume_str).group())
+                m_vol = re.search(r'\d+', volume_str)
+                if not m_vol:
+                    return "Please specify a volume level between 0 and 100, sir."
+                volume = int(m_vol.group())
                 return self.jarvis.music_controller.set_volume(volume)
             except Exception:
                 return "Please specify a volume level between 0 and 100, sir."
@@ -4470,7 +5921,27 @@ class EnhancedCommandProcessor(CommandProcessor):
         return self.jarvis.music_controller.previous_track()
 
     def _handle_unmute(self, cmd, cmd_lower):
+        if getattr(self.jarvis, 'voice_muted', False) or 'jarvis' in cmd_lower or 'mic' in cmd_lower or cmd_lower.strip() == 'unmute':
+            return self._handle_voice_unmute(cmd, cmd_lower)
         return self.jarvis.system_controller.unmute_volume()
+
+    def _handle_voice_mute(self, cmd, cmd_lower):
+        if any(w in cmd_lower for w in ('system', 'volume', 'speaker', 'pc', 'laptop')):
+            return self.jarvis.system_controller.mute_volume()
+        self.jarvis.voice_muted = True
+        self.jarvis.interrupt_speech()
+        return "Muted, sir. Double-clap or say unmute anytime."
+
+    def _handle_voice_unmute(self, cmd, cmd_lower):
+        if any(w in cmd_lower for w in ('system', 'volume', 'speaker', 'pc', 'laptop')):
+            return self.jarvis.system_controller.unmute_volume()
+        self.jarvis.voice_muted = False
+        return "Unmuted and listening, sir."
+
+    def _handle_jarvis_exit(self, cmd, cmd_lower):
+        self.jarvis.shutdown_requested = True
+        self.jarvis.shutdown_flag = True
+        return "Shutting down now, sir. Goodbye."
 
     def _handle_switch_app(self, cmd, cmd_lower):
         app = self._extract_after(cmd, "switch to ")
@@ -4554,17 +6025,23 @@ class EnhancedCommandProcessor(CommandProcessor):
     
     def _handle_slow_speech(self, cmd, cmd_lower):
         """Set slower speech rate"""
+        self.jarvis.config.set('tts_rate', 140)
         if self.jarvis.os_type == OSType.WINDOWS and self.jarvis.enhanced_speech_manager.tts_engine:
-            self.jarvis.enhanced_speech_manager.tts_engine.setProperty('rate', 140)
-            return "Speech rate set to slow, sir."
-        return "Speech rate adjustment not available on this platform."
+            try:
+                self.jarvis.enhanced_speech_manager.tts_engine.setProperty('rate', 140)
+            except Exception:
+                pass
+        return "Speech rate set to slow, sir."
     
     def _handle_fast_speech(self, cmd, cmd_lower):
         """Set faster speech rate"""
+        self.jarvis.config.set('tts_rate', 225)
         if self.jarvis.os_type == OSType.WINDOWS and self.jarvis.enhanced_speech_manager.tts_engine:
-            self.jarvis.enhanced_speech_manager.tts_engine.setProperty('rate', 220)
-            return "Speech rate set to fast, sir."
-        return "Speech rate adjustment not available on this platform."
+            try:
+                self.jarvis.enhanced_speech_manager.tts_engine.setProperty('rate', 225)
+            except Exception:
+                pass
+        return "Speech rate set to fast, sir."
     
     def _handle_change_accent(self, cmd, cmd_lower):
         """Change accent/voice"""
@@ -4578,36 +6055,56 @@ class EnhancedCommandProcessor(CommandProcessor):
     def _handle_voice_style(self, cmd, cmd_lower):
         """Change voice style"""
         styles = {
-            'professional': {'rate': 180, 'volume': 0.9},
-            'casual': {'rate': 160, 'volume': 0.8},
-            'excited': {'rate': 220, 'volume': 1.0},
-            'calm': {'rate': 150, 'volume': 0.7},
+            'professional': {'rate': 185, 'volume': 0.9},
+            'casual': {'rate': 170, 'volume': 0.85},
+            'excited': {'rate': 215, 'volume': 1.0},
+            'calm': {'rate': 150, 'volume': 0.75},
         }
         
         if "to " in cmd_lower:
             style = cmd_lower.split("to ", 1)[1].strip()
             if style in styles:
+                params = styles[style]
+                self.jarvis.config.set('tts_rate', int(params['rate']))
                 if self.jarvis.os_type == OSType.WINDOWS and self.jarvis.enhanced_speech_manager.tts_engine:
-                    params = styles[style]
-                    self.jarvis.enhanced_speech_manager.tts_engine.setProperty('rate', params['rate'])
-                    self.jarvis.enhanced_speech_manager.tts_engine.setProperty('volume', params['volume'])
-                    return f"Voice style changed to {style}, sir."
+                    try:
+                        self.jarvis.enhanced_speech_manager.tts_engine.setProperty('rate', params['rate'])
+                        self.jarvis.enhanced_speech_manager.tts_engine.setProperty('volume', params['volume'])
+                    except Exception:
+                        pass
+                return f"Voice style changed to {style}, sir."
         
         return f"Available styles: {', '.join(styles.keys())}, sir."
+
+    def _handle_diagnostics(self, cmd, cmd_lower):
+        """Run full system & API diagnostics when user reports an issue."""
+        if hasattr(self.jarvis, 'run_system_diagnostics'):
+            return self.jarvis.run_system_diagnostics()
+        return self.jarvis.system_controller.get_system_info()
 
 # ============================================================================
 # LOW-LATENCY AUDIO INPUT ENGINE (VAD + PRE-ROLL + BARGE-IN)
 # ============================================================================
 class AudioInputEngine:
-    """PyAudio + NumPy VAD audio engine with pre-roll buffer and mic auto-reconnect."""
+    """PyAudio + NumPy VAD audio engine with spectral noise cancellation, main-voice isolation, and pre-roll."""
 
     SAMPLE_RATE = 16000
     FRAME_DURATION_MS = 30
     CHUNK_SIZE = int(SAMPLE_RATE * FRAME_DURATION_MS / 1000)  # 480 samples = 30ms
+    FFT_SIZE = 512
+    VOICE_LOW_HZ = 85.0
+    VOICE_HIGH_HZ = 3800.0
 
     def __init__(self, config: ConfigManager):
         self.config = config
         self.noise_floor = 250.0
+        self.band_noise_floor = 120.0
+        self.denoised_noise_floor = 100.0
+        self.main_voice_rms = 0.0
+        self.noise_psd = None
+        self.double_clap_detected_in_wait = False
+        self.input_device_index: Optional[int] = None
+        self.input_device_name: str = ""
         self.available = False
         self._pa = None
         self._stream = None
@@ -4622,6 +6119,113 @@ class AudioInputEngine:
             "avg_rms": 0.0,
         }
         self._init_pyaudio()
+        self._init_dsp_tables()
+
+    def _init_dsp_tables(self):
+        """Precompute FFT frequency bins, voice-band mask, and Parseval weights."""
+        try:
+            import numpy as np
+            self._np = np
+            freqs = np.fft.rfftfreq(self.FFT_SIZE, d=1.0 / float(self.SAMPLE_RATE))
+            self._fft_freqs = freqs
+            self._voice_bin_mask = (freqs >= self.VOICE_LOW_HZ) & (freqs <= self.VOICE_HIGH_HZ)
+
+            # Smooth bandpass mask (60-4200 Hz passband, 1.0 across 100-3600 Hz)
+            bp = np.zeros_like(freqs, dtype=np.float32)
+            for idx, f in enumerate(freqs):
+                if 100.0 <= f <= 3600.0:
+                    bp[idx] = 1.0
+                elif 60.0 <= f < 100.0:
+                    bp[idx] = 0.5 * (1.0 - math.cos(math.pi * (f - 60.0) / 40.0))
+                elif 3600.0 < f <= 4200.0:
+                    bp[idx] = 0.5 * (1.0 + math.cos(math.pi * (f - 3600.0) / 600.0))
+            self._bandpass_mask = bp
+
+            # RFFT Parseval weights (DC & Nyquist have weight 1, interior bins weight 2)
+            pw = np.full(freqs.shape[0], 2.0, dtype=np.float32)
+            pw[0] = 1.0
+            pw[-1] = 1.0
+            self._parseval_weights = pw
+            self._hann_win = np.hanning(self.FFT_SIZE).astype(np.float32)
+        except Exception:
+            self._fft_freqs = None
+            self._voice_bin_mask = None
+            self._bandpass_mask = None
+            self._parseval_weights = None
+            self._hann_win = None
+
+    def _ensure_dsp(self):
+        if not hasattr(self, '_np') or self._np is None:
+            import numpy as np
+            self._np = np
+        if not hasattr(self, '_voice_bin_mask') or self._voice_bin_mask is None:
+            self._init_dsp_tables()
+
+    def _select_best_input_device(self) -> Optional[int]:
+        """Select a real microphone device and avoid loopback devices like Stereo Mix."""
+        if not self._pa:
+            return None
+        loopback_keywords = ("stereo mix", "what u hear", "loopback", "wave out", "virtual audio", "vb-audio")
+        preferred_keywords = ("microphone array", "microphone", "mic", "headset", "webcam", "usb audio")
+
+        configured_idx = self.config.get("mic_device_index", None) if hasattr(self, "config") and self.config else None
+        if isinstance(configured_idx, int) and configured_idx >= 0:
+            try:
+                info = self._pa.get_device_info_by_index(configured_idx)
+                if info and info.get("maxInputChannels", 0) > 0:
+                    self.input_device_name = str(info.get("name", ""))
+                    return configured_idx
+            except Exception:
+                pass
+
+        best_idx = None
+        best_score = -999
+        best_name = ""
+        try:
+            default_info = self._pa.get_default_input_device_info()
+            default_idx = int(default_info.get("index", -1)) if default_info else -1
+        except Exception:
+            default_idx = -1
+
+        try:
+            count = self._pa.get_device_count()
+            for idx in range(count):
+                try:
+                    info = self._pa.get_device_info_by_index(idx)
+                except Exception:
+                    continue
+                if not info or info.get("maxInputChannels", 0) <= 0:
+                    continue
+                name = str(info.get("name", ""))
+                name_low = name.lower()
+                host_api = int(info.get("hostApi", 0))
+
+                score = 0
+                if any(bad in name_low for bad in loopback_keywords):
+                    score -= 100
+                if any(good in name_low for good in preferred_keywords):
+                    score += 50
+                if "microphone array" in name_low:
+                    score += 20
+                if idx == default_idx:
+                    score += 15
+                if host_api == 0:  # Prefer primary MME host API for 16kHz compatibility on Windows
+                    score += 10
+                if "sound mapper" in name_low or "primary sound capture" in name_low:
+                    score -= 15
+
+                if score > best_score:
+                    best_score = score
+                    best_idx = idx
+                    best_name = name
+        except Exception:
+            return default_idx if default_idx >= 0 else None
+
+        if best_idx is not None:
+            self.input_device_name = best_name
+            logger.info(f"AudioInputEngine selected mic [{best_idx}]: {best_name}")
+            return best_idx
+        return default_idx if default_idx >= 0 else None
 
     def _init_pyaudio(self):
         try:
@@ -4630,9 +6234,13 @@ class AudioInputEngine:
             self._pyaudio = pyaudio
             self._np = np
             self._pa = pyaudio.PyAudio()
-            # Probe default input device
-            info = self._pa.get_default_input_device_info()
-            self.available = bool(info and info.get('maxInputChannels', 0) > 0)
+            self.input_device_index = self._select_best_input_device()
+            if self.input_device_index is not None:
+                info = self._pa.get_device_info_by_index(self.input_device_index)
+            else:
+                info = self._pa.get_default_input_device_info()
+            channels = info.get('maxInputChannels', 0) if info else 0
+            self.available = isinstance(channels, (int, float)) and channels > 0
         except Exception as e:
             logger.debug(f"AudioInputEngine PyAudio unavailable ({e})")
             self.available = False
@@ -4647,13 +6255,16 @@ class AudioInputEngine:
                     self._stream.close()
                 except Exception:
                     pass
-            self._stream = self._pa.open(
-                format=self._pyaudio.paInt16,
-                channels=1,
-                rate=self.SAMPLE_RATE,
-                input=True,
-                frames_per_buffer=self.CHUNK_SIZE,
-            )
+            open_kwargs: Dict[str, Any] = {
+                "format": self._pyaudio.paInt16,
+                "channels": 1,
+                "rate": self.SAMPLE_RATE,
+                "input": True,
+                "frames_per_buffer": self.CHUNK_SIZE,
+            }
+            if getattr(self, "input_device_index", None) is not None:
+                open_kwargs["input_device_index"] = self.input_device_index
+            self._stream = self._pa.open(**open_kwargs)
             return self._stream
         except Exception as e:
             logger.warning(f"Mic stream open failed: {e}")
@@ -4661,6 +6272,7 @@ class AudioInputEngine:
             return None
 
     def _frame_stats(self, data: bytes) -> Tuple[float, float]:
+        self._ensure_dsp()
         samples = self._np.frombuffer(data, dtype=self._np.int16).astype(self._np.float32)
         if samples.size == 0:
             return 0.0, 0.0
@@ -4671,6 +6283,7 @@ class AudioInputEngine:
 
     def _frame_zcr(self, data: bytes) -> float:
         """Zero-crossing rate (0.0 to 1.0) to separate human speech from rumble/hiss."""
+        self._ensure_dsp()
         samples = self._np.frombuffer(data, dtype=self._np.int16).astype(self._np.float32)
         if samples.size < 2:
             return 0.0
@@ -4679,12 +6292,44 @@ class AudioInputEngine:
         crossings = self._np.sum(signs[1:] != signs[:-1])
         return float(crossings) / float(samples.size - 1)
 
+    def _analyze_frame(self, data: bytes):
+        """Return (raw_rms, denoised_voice_rms, voice_band_ratio, zcr, weighted_psd)."""
+        self._ensure_dsp()
+        np = self._np
+        samples = np.frombuffer(data, dtype=np.int16).astype(np.float32)
+        if samples.size < 2:
+            return 0.0, 0.0, 0.0, 0.0, None
+        samples = samples - np.mean(samples)
+        raw_rms = float(np.sqrt(np.mean(samples * samples)))
+
+        signs = np.signbit(samples)
+        zcr = float(np.sum(signs[1:] != signs[:-1])) / float(samples.size - 1)
+
+        spec = np.fft.rfft(samples, n=self.FFT_SIZE)
+        mag2 = (spec.real * spec.real + spec.imag * spec.imag)
+        weighted_psd = mag2 * self._parseval_weights
+
+        denom = float(self.FFT_SIZE * samples.size)
+        total_energy = float(np.sum(weighted_psd))
+        voice_energy = float(np.sum(weighted_psd[self._voice_bin_mask]))
+        voice_band_ratio = voice_energy / max(total_energy, 1e-9)
+
+        noise_psd = getattr(self, 'noise_psd', None)
+        if noise_psd is not None and noise_psd.shape == weighted_psd.shape:
+            clean_psd = np.maximum(0.0, weighted_psd - 1.2 * noise_psd)
+            denoised_voice_energy = float(np.sum(clean_psd[self._voice_bin_mask]))
+        else:
+            denoised_voice_energy = voice_energy
+
+        denoised_voice_rms = float(math.sqrt(max(0.0, denoised_voice_energy / denom)))
+        return raw_rms, denoised_voice_rms, voice_band_ratio, zcr, weighted_psd
+
     def _is_speech_like(self, data: bytes, rms: float, speech_thresh: float) -> bool:
-        """Verify both energy above noise floor and human-speech spectral ZCR band."""
+        """Verify energy above threshold, human-speech ZCR band, and voice-band spectral concentration."""
         if rms < speech_thresh:
             return False
-        zcr = self._frame_zcr(data)
-        return 0.012 <= zcr <= 0.45
+        _, _, voice_band_ratio, zcr, _ = self._analyze_frame(data)
+        return (0.012 <= zcr <= 0.45) and (voice_band_ratio >= 0.30)
 
     def is_clap_frame(self, data: bytes, sensitivity: float = 1.0) -> bool:
         """Detect a sharp percussive clap transient (high peak + high crest factor)."""
@@ -4692,9 +6337,9 @@ class AudioInputEngine:
         if rms <= 0.0:
             return False
         sens = max(0.4, min(2.0, float(sensitivity)))
-        peak_thresh = max(self.noise_floor * 8.0, 3400.0) / sens
+        peak_thresh = max(self.noise_floor * 7.0, 12000.0) / sens
         crest_factor = peak / max(rms, 1.0)
-        return peak >= peak_thresh and crest_factor >= 3.3
+        return peak >= peak_thresh and crest_factor >= 5.5
 
     def detect_single_clap(self, timeout: float = 0.35, cooldown: float = 2.5, cancel_event: Optional[threading.Event] = None) -> bool:
         """Detect a genuine isolated clap with cooldown & post-clap decay check to avoid speech false triggers."""
@@ -4776,23 +6421,111 @@ class AudioInputEngine:
     def calibrate(self, duration: float = 0.6):
         if not self.available:
             return
+        self._ensure_dsp()
         with self._lock:
             stream = self._open_stream()
             if not stream:
                 return
             frames = max(5, int((duration * 1000) / self.FRAME_DURATION_MS))
-            rms_vals = []
+            raw_rms_vals = []
+            band_rms_vals = []
+            psds = []
             for _ in range(frames):
                 try:
                     data = stream.read(self.CHUNK_SIZE, exception_on_overflow=False)
-                    rms, _ = self._frame_stats(data)
-                    rms_vals.append(rms)
+                    raw_rms, band_rms, _, _, weighted_psd = self._analyze_frame(data)
+                    raw_rms_vals.append(raw_rms)
+                    band_rms_vals.append(band_rms)
+                    if weighted_psd is not None:
+                        psds.append(weighted_psd)
                 except Exception:
                     break
-            if rms_vals:
-                median_rms = float(self._np.median(rms_vals))
-                self.noise_floor = max(150.0, min(median_rms * 1.4, 1800.0))
-                logger.info(f"AudioInputEngine calibrated noise_floor={self.noise_floor:.1f}")
+            if raw_rms_vals:
+                np = self._np
+                median_raw = float(np.median(raw_rms_vals))
+                median_band = float(np.median(band_rms_vals)) if band_rms_vals else median_raw
+                self.noise_floor = max(120.0, min(median_raw * 1.3, 1400.0))
+                self.band_noise_floor = max(60.0, min(median_band * 1.25, 900.0))
+                if psds:
+                    self.noise_psd = np.percentile(np.stack(psds, axis=0), 40, axis=0).astype(np.float32)
+                    # Measure residual denoised noise floor AFTER spectral subtraction
+                    denom = float(self.FFT_SIZE * self.CHUNK_SIZE)
+                    res_vals = []
+                    for p in psds:
+                        clean_p = np.maximum(0.0, p - 1.2 * self.noise_psd)
+                        e_v = float(np.sum(clean_p[self._voice_bin_mask]))
+                        res_vals.append(math.sqrt(max(0.0, e_v / denom)))
+                    self.denoised_noise_floor = max(45.0, min(float(np.median(res_vals)) * 1.35, 320.0))
+                logger.info(
+                    f"AudioInputEngine calibrated noise_floor={self.noise_floor:.1f}, "
+                    f"band_noise_floor={self.band_noise_floor:.1f}, "
+                    f"denoised_noise_floor={self.denoised_noise_floor:.1f}"
+                )
+
+    def _denoise_utterance(self, pcm_arr):
+        """Apply voice-band bandpass + spectral subtraction + gentle AGC to isolate the main voice."""
+        self._ensure_dsp()
+        np = self._np
+        if pcm_arr.size == 0:
+            return pcm_arr
+
+        # Remove DC offset first
+        x = pcm_arr.astype(np.float32) - float(np.mean(pcm_arr))
+        if x.size < self.FFT_SIZE:
+            return np.clip(x, -32768, 32767).astype(np.int16)
+
+        hop = self.FFT_SIZE // 2  # 50% overlap (256 samples)
+        win = self._hann_win
+        pad_len = (hop - ((x.size - self.FFT_SIZE) % hop)) % hop
+        x_padded = np.pad(x, (hop, hop + pad_len), mode='constant')
+
+        out = np.zeros_like(x_padded, dtype=np.float32)
+        win_sum = np.zeros_like(x_padded, dtype=np.float32)
+
+        noise_psd = getattr(self, 'noise_psd', None)
+        # Scale noise_psd from 480-sample rectangular frame to 512-sample Hann frame
+        hann_energy_ratio = float(np.sum(win * win)) / float(self.CHUNK_SIZE)
+        scaled_noise = (noise_psd * hann_energy_ratio) if (noise_psd is not None and noise_psd.shape[0] == (self.FFT_SIZE // 2 + 1)) else None
+
+        bp_mask = self._bandpass_mask
+        pw = self._parseval_weights
+        alpha = 0.85  # Gentle spectral subtraction preserves natural speech clarity for STT
+        spectral_floor = 0.20
+
+        for start in range(0, x_padded.size - self.FFT_SIZE + 1, hop):
+            frame = x_padded[start:start + self.FFT_SIZE] * win
+            spec = np.fft.rfft(frame)
+            mag2 = (spec.real * spec.real + spec.imag * spec.imag) * pw
+
+            if scaled_noise is not None:
+                gain = (mag2 - alpha * scaled_noise) / (mag2 + 1e-6)
+                gain = np.clip(gain, spectral_floor, 1.0)
+                # 3-bin spectral smoothing to prevent musical-noise artifacts
+                if gain.size >= 3:
+                    smoothed = gain.copy()
+                    smoothed[1:-1] = 0.2 * gain[:-2] + 0.6 * gain[1:-1] + 0.2 * gain[2:]
+                    gain = smoothed
+            else:
+                gain = np.ones_like(mag2, dtype=np.float32)
+
+            total_gain = gain * bp_mask
+            clean_frame = np.fft.irfft(spec * total_gain, n=self.FFT_SIZE)
+            out[start:start + self.FFT_SIZE] += clean_frame * win
+            win_sum[start:start + self.FFT_SIZE] += win * win
+
+        valid = win_sum > 1e-6
+        out[valid] /= win_sum[valid]
+        cleaned = out[hop:hop + x.size]
+
+        # Gentle AGC: bring quiet/distant main voice up to a clear level without clipping
+        rms = float(np.sqrt(np.mean(cleaned * cleaned))) if cleaned.size > 0 else 0.0
+        peak = float(np.max(np.abs(cleaned))) if cleaned.size > 0 else 0.0
+        if 30.0 < rms < 2200.0 and peak > 0.0:
+            target_gain = min(2600.0 / rms, 4.0, 28000.0 / peak)
+            if target_gain > 1.05:
+                cleaned = cleaned * target_gain
+
+        return np.clip(cleaned, -32768, 32767).astype(np.int16)
 
     def capture_utterance(
         self,
@@ -4801,9 +6534,11 @@ class AudioInputEngine:
         on_speech_start=None,
         cancel_event: Optional[threading.Event] = None,
     ):
-        """Listen with pre-roll ring buffer and adaptive VAD; returns sr.AudioData or None."""
+        """Listen with pre-roll ring buffer, spectral noise cancellation, and main-voice isolation."""
         if not self.available or not SPEECH_AVAILABLE:
             return None
+        self._ensure_dsp()
+        self.double_clap_detected_in_wait = False
 
         with self._lock:
             stream = self._stream if (self._stream and self._stream.is_active()) else self._open_stream()
@@ -4814,22 +6549,49 @@ class AudioInputEngine:
                 if not stream:
                     return None
 
-            pre_roll = deque(maxlen=12)  # ~360ms pre-roll prevents clipping first words
+            # Drain stale buffered audio (e.g. from TTS tail) so VAD starts on fresh live mic input
+            if hasattr(stream, "get_read_available"):
+                try:
+                    for _ in range(150):
+                        if stream.get_read_available() < self.CHUNK_SIZE:
+                            break
+                        stream.read(self.CHUNK_SIZE, exception_on_overflow=False)
+                except Exception:
+                    pass
+
+            pre_roll = deque(maxlen=15)  # ~450ms pre-roll prevents clipping first words
             voiced_frames: List[bytes] = []
             speech_started = False
             speech_onset_count = 0
             silence_frames = 0
+            zero_frames = 0
+            reconnected_zero = False
+            clap_times: List[float] = []
+            clap_cooldown_until = 0.0
+            clap_enabled = bool(self.config.get('double_clap_enabled', True))
+            clap_sens = float(self.config.get('clap_sensitivity', 1.0))
             silence_limit_frames = max(15, int(self.config.get('vad_silence_duration', 0.9) * 1000 / self.FRAME_DURATION_MS))
             max_wait_frames = max(10, int(timeout * 1000 / self.FRAME_DURATION_MS))
             max_phrase_frames = max(30, int(phrase_limit * 1000 / self.FRAME_DURATION_MS))
-            speech_thresh = max(self.noise_floor * 2.8, 420.0)
+
+            def _compute_thresh() -> float:
+                res_floor = getattr(self, 'denoised_noise_floor', 100.0)
+                base = max(res_floor * 1.75, 160.0)
+                return min(base, 560.0)
+
+            def _compute_silence_thresh(sp_th: float) -> float:
+                res_floor = getattr(self, 'denoised_noise_floor', 100.0)
+                return max(res_floor * 1.25, sp_th * 0.72)
+
+            speech_thresh = _compute_thresh()
+            silence_thresh = _compute_silence_thresh(speech_thresh)
 
             wait_count = 0
             phrase_count = 0
             speech_rms_vals: List[float] = []
             self.last_capture_meta = {
                 "speech_detected": False,
-                "noise_interfered": self.noise_floor > 900.0,
+                "noise_interfered": self.band_noise_floor > 600.0,
                 "snr_db": 0.0,
                 "duration_s": 0.0,
                 "avg_rms": 0.0,
@@ -4847,23 +6609,79 @@ class AudioInputEngine:
                             return None
                         continue
 
-                    rms, _ = self._frame_stats(data)
-                    self._emit_level(rms)
+                    raw_rms, denoised_rms, band_ratio, zcr, weighted_psd = self._analyze_frame(data)
+                    if raw_rms == 0.0:
+                        zero_frames += 1
+                        if zero_frames >= 20 and not reconnected_zero:
+                            reconnected_zero = True
+                            zero_frames = 0
+                            logger.warning("Mic stream returning silence; reconnecting stream...")
+                            stream = self._open_stream()
+                            if not stream:
+                                return None
+                            continue
+                    else:
+                        zero_frames = 0
+
+                    self._emit_level(max(denoised_rms, raw_rms * 0.5))
 
                     if not speech_started:
                         pre_roll.append(data)
                         wait_count += 1
-                        # Slowly adapt noise floor when quiet
-                        if rms < speech_thresh * 0.8:
-                            self.noise_floor = 0.95 * self.noise_floor + 0.05 * max(140.0, rms)
-                            speech_thresh = max(self.noise_floor * 2.8, 420.0)
 
-                        if self._is_speech_like(data, rms, speech_thresh):
+                        # Inline double-clap detection while waiting (zero blind gap)
+                        now_t = time.time()
+                        if clap_enabled and now_t >= clap_cooldown_until and self.is_clap_frame(data, clap_sens):
+                            clap_times.append(now_t)
+                            clap_cooldown_until = now_t + 0.16
+                            if len(clap_times) >= 2:
+                                delta = clap_times[-1] - clap_times[-2]
+                                if 0.16 <= delta <= 0.85:
+                                    self.double_clap_detected_in_wait = True
+                                    return None
+                                clap_times = [clap_times[-1]]
+
+                        # Adapt noise profile only on genuinely quiet, non-speech frames
+                        if denoised_rms < speech_thresh * 0.70 and band_ratio < 0.75:
+                            res_floor = getattr(self, 'denoised_noise_floor', 100.0)
+                            alpha_res = 0.12 if denoised_rms < res_floor else 0.02
+                            self.denoised_noise_floor = max(
+                                45.0,
+                                min(320.0, (1.0 - alpha_res) * res_floor + alpha_res * max(35.0, denoised_rms)),
+                            )
+                            self.band_noise_floor = max(
+                                60.0,
+                                min(900.0, 0.95 * self.band_noise_floor + 0.05 * max(50.0, denoised_rms)),
+                            )
+                            self.noise_floor = max(
+                                120.0,
+                                min(1400.0, 0.95 * self.noise_floor + 0.05 * max(100.0, raw_rms)),
+                            )
+                            if weighted_psd is not None:
+                                if self.noise_psd is None or self.noise_psd.shape != weighted_psd.shape:
+                                    self.noise_psd = weighted_psd.copy()
+                                else:
+                                    self.noise_psd = 0.94 * self.noise_psd + 0.06 * weighted_psd
+                            speech_thresh = _compute_thresh()
+                            silence_thresh = _compute_silence_thresh(speech_thresh)
+
+                        # Main-voice foreground gate: require speech-band energy, vocal ZCR, and foreground prominence
+                        fg_floor = speech_thresh
+                        if self.main_voice_rms > 400.0 and getattr(self, 'denoised_noise_floor', 100.0) > 120.0:
+                            fg_floor = max(speech_thresh, min(self.main_voice_rms * 0.14, 420.0))
+
+                        is_fg_speech = (
+                            denoised_rms >= fg_floor
+                            and (0.012 <= zcr <= 0.45)
+                            and (band_ratio >= 0.30)
+                        )
+
+                        if is_fg_speech:
                             speech_onset_count += 1
-                            if speech_onset_count >= 4:  # ~120ms sustained speech-like onset prevents room-noise triggers
+                            if speech_onset_count >= 2:  # ~60ms responsive main-voice onset
                                 speech_started = True
                                 voiced_frames.extend(pre_roll)
-                                speech_rms_vals.append(rms)
+                                speech_rms_vals.append(denoised_rms)
                                 if on_speech_start:
                                     on_speech_start()
                         else:
@@ -4874,9 +6692,9 @@ class AudioInputEngine:
                     else:
                         voiced_frames.append(data)
                         phrase_count += 1
-                        if rms >= speech_thresh * 0.75:
+                        if denoised_rms >= silence_thresh and band_ratio >= 0.25:
                             silence_frames = 0
-                            speech_rms_vals.append(rms)
+                            speech_rms_vals.append(denoised_rms)
                         else:
                             silence_frames += 1
 
@@ -4885,51 +6703,55 @@ class AudioInputEngine:
             finally:
                 self._emit_level(0.0)
 
-            # Require meaningful speech length (> ~200ms beyond pre-roll) to avoid phantom STT calls
-            if len(voiced_frames) < 18:
+            # Require meaningful speech length (> ~180ms beyond pre-roll) to avoid phantom STT calls
+            if len(voiced_frames) < 16 or not speech_rms_vals:
                 return None
 
             avg_rms = float(sum(speech_rms_vals) / max(1, len(speech_rms_vals)))
-            snr_db = 20.0 * math.log10(max(avg_rms, 1.0) / max(self.noise_floor, 1.0))
+            snr_db = 20.0 * math.log10(max(avg_rms, 1.0) / max(self.band_noise_floor, 60.0))
+            if snr_db >= 5.0:
+                self.main_voice_rms = (
+                    avg_rms if self.main_voice_rms <= 0.0
+                    else (0.75 * self.main_voice_rms + 0.25 * avg_rms)
+                )
+
             self.last_capture_meta = {
                 "speech_detected": True,
-                "noise_interfered": snr_db < 6.5 or self.noise_floor > 900.0,
+                "noise_interfered": snr_db < 6.5 or self.band_noise_floor > 600.0,
                 "snr_db": round(snr_db, 1),
                 "duration_s": round(len(voiced_frames) * self.FRAME_DURATION_MS / 1000.0, 2),
                 "avg_rms": round(avg_rms, 1),
             }
 
             raw_pcm = b"".join(voiced_frames)
-            # Remove DC offset across captured utterance for cleaner STT
-            pcm_arr = self._np.frombuffer(raw_pcm, dtype=self._np.int16).astype(self._np.float32)
+            pcm_arr = self._np.frombuffer(raw_pcm, dtype=self._np.int16)
             if pcm_arr.size > 0:
-                pcm_arr = self._np.clip(pcm_arr - self._np.mean(pcm_arr), -32768, 32767).astype(self._np.int16)
-                raw_pcm = pcm_arr.tobytes()
+                cleaned_arr = self._denoise_utterance(pcm_arr)
+                raw_pcm = cleaned_arr.tobytes()
             return sr.AudioData(raw_pcm, self.SAMPLE_RATE, 2)
 
     def detect_barge_in(self, stop_check) -> bool:
-        """Monitor mic during TTS playback; returns True if sustained speech or clap is detected."""
-        if not self.available:
+        """Monitor mic during TTS playback; returns True only on loud sustained foreground speech."""
+        if not self.available or not self.config.get('barge_in_enabled', True):
             return False
+        self._ensure_dsp()
         with self._lock:
             stream = self._stream if (self._stream and self._stream.is_active()) else self._open_stream()
             if not stream:
                 return False
             mult = float(self.config.get('barge_in_threshold', 2.4))
-            barge_thresh = max(self.noise_floor * mult, 550.0)
-            sensitivity = float(self.config.get('clap_sensitivity', 1.0))
+            res_floor = getattr(self, 'denoised_noise_floor', 100.0)
+            barge_thresh = max(res_floor * max(mult * 2.5, 6.0), 4800.0)
             consecutive = 0
             while stop_check():
                 try:
                     data = stream.read(self.CHUNK_SIZE, exception_on_overflow=False)
                 except Exception:
                     return False
-                if self.config.get('clap_shutdown_enabled', True) and self.is_clap_frame(data, sensitivity):
-                    return True
-                rms, _ = self._frame_stats(data)
-                if self._is_speech_like(data, rms, barge_thresh):
+                _, denoised_rms, band_ratio, zcr, _ = self._analyze_frame(data)
+                if denoised_rms >= barge_thresh and (0.012 <= zcr <= 0.45) and band_ratio >= 0.42:
                     consecutive += 1
-                    if consecutive >= 6:  # ~180ms sustained speech
+                    if consecutive >= 10:  # ~300ms sustained loud speech avoids speaker-echo self-interrupts
                         return True
                 else:
                     consecutive = max(0, consecutive - 1)
@@ -4975,10 +6797,10 @@ class ListeningAnalyzer:
             "heard_text": heard_text or "",
             "failed_reason": failed_reason,
             "confidence": round(float(confidence), 3),
-            "meaningful_speech": bool(meaningful_speech),
-            "noise_interfered": bool(noise_interfered),
-            "sentence_complete": bool(sentence_complete),
-            "intent_understood": bool(intent_understood),
+            "meaningful_speech": meaningful_speech,
+            "noise_interfered": noise_interfered,
+            "sentence_complete": sentence_complete,
+            "intent_understood": intent_understood,
             "snr_db": round(float(snr_db), 1),
             "recognition_ms": round(float(recognition_ms), 1),
         }
@@ -5044,7 +6866,7 @@ class ConfirmationClassifier:
 class ProductivitySuite:
     """Safe calculator, unit converter, timers, notes, reminders, and document summarizer."""
 
-    _SAFE_OPS = {
+    _SAFE_OPS: Dict[Any, Any] = {
         ast.Add: lambda a, b: a + b,
         ast.Sub: lambda a, b: a - b,
         ast.Mult: lambda a, b: a * b,
@@ -5525,7 +7347,7 @@ class AutonomousTaskBrain:
         if not results:
             return None
         joined = " ".join(r.strip() for r in results if r and r.strip())
-        self.jarvis.context_memory.add_interaction(utterance, target=plan[-1].get("tool"), result=joined[:200])
+        self.jarvis.context_memory.add_interaction(utterance, target=str(plan[-1].get("tool") or ""), result=joined[:200])
         return joined
 
 
@@ -5549,6 +7371,7 @@ class JarvisMarkIEnhanced:
         self.min_command_length = 3
         self.listening_analyzer = ListeningAnalyzer()
         self.last_unclear_speech = False
+        self.voice_muted = False
         self.shutdown_requested = False
         
         # Initialize core systems
@@ -5577,8 +7400,16 @@ class JarvisMarkIEnhanced:
                 self.recognizer.energy_threshold = self.config.get('energy_threshold', 300)
                 self.recognizer.dynamic_energy_threshold = self.config.get('dynamic_energy', True)
                 self.recognizer.pause_threshold = self.config.get('vad_silence_duration', 0.9)
-                self.mic = sr.Microphone()
+                self.recognizer.operation_timeout = 5
                 self.audio_engine = AudioInputEngine(self.config)
+                mic_idx = getattr(self.audio_engine, 'input_device_index', None)
+                try:
+                    self.mic = sr.Microphone(device_index=mic_idx) if mic_idx is not None else sr.Microphone()
+                except Exception as mic_exc:
+                    logger.debug(f"sr.Microphone fallback unavailable ({mic_exc}); using AudioInputEngine.")
+                    self.mic = None
+                if self.mic is None and not (self.audio_engine and self.audio_engine.available):
+                    raise OSError("No microphone input device available")
             except Exception as e:
                 logger.warning(f"Microphone unavailable ({e}); falling back to text mode.")
                 self.recognizer = None
@@ -5623,13 +7454,20 @@ class JarvisMarkIEnhanced:
         self.system_state = SystemState.INITIALIZING
         self.last_user_language = self.config.get('language_mode', 'auto')
         self.last_audio_data = None
+        self._last_tts_end_time = 0.0
         self._state_callbacks = []
         self._cancel_event = threading.Event()
         self.services_ready = {
-            'ai': bool(self.config.get('api_key')),
-            'mic': bool(self.mic is not None),
+            'ai': bool(self.config.get('api_key')) or self.ai.is_ollama_available(),
+            'mic': (self.mic is not None) or bool(self.audio_engine and self.audio_engine.available),
             'tts': True,
         }
+        if (
+            self.ai.is_ollama_available()
+            and "unittest" not in sys.modules
+            and "pytest" not in sys.modules
+        ):
+            threading.Thread(target=self.ai.warmup_ollama, daemon=True).start()
         
         # Statistics
         self.stats = {
@@ -5654,10 +7492,15 @@ class JarvisMarkIEnhanced:
         self.response_cache = {
             "hello": "Hello, sir. How may I assist you?",
             "hello jarvis": "Hello, sir. How may I assist you?",
+            "hello buddy": "Hey there, sir! Ready for your commands.",
             "hi": "Hello, sir. What can I do for you?",
             "hi jarvis": "Hey there, sir. What can I do for you?",
             "hey": "Hey there, sir. Ready for your commands.",
             "hey jarvis": "Hey there, sir. Ready for your commands.",
+            "namaste": "Namaste sir! Bataiye, aaj kya madad karoon?",
+            "namaste jarvis": "Namaste sir! Main ready hoon, boliye.",
+            "how are you": "Running at peak performance, sir! How can I help?",
+            "kaise ho": "Bilkul badhiya hoon sir! Aap bataiye, kya kaam hai?",
             "time": lambda: f"The current time is {datetime.now().strftime('%I:%M %p')}, sir.",
             "date": lambda: f"Today is {datetime.now().strftime('%A, %B %d, %Y')}, sir.",
             "weather": lambda: self.weather_service.get_weather(None),
@@ -5691,6 +7534,7 @@ class JarvisMarkIEnhanced:
                         source,
                         duration=self.config.get('ambient_noise_duration', 0.8)
                     )
+                self.recognizer.energy_threshold = min(max(float(self.recognizer.energy_threshold), 150.0), 900.0)
             print("✓ Microphone ready\n")
         except Exception as e:
             logger.error(f"Mic calibration failed: {e}")
@@ -5741,7 +7585,7 @@ class JarvisMarkIEnhanced:
                 self.last_user_language = conv["language"]
         return conv
 
-    def speak(self, text: str, language: str = None, human_like: bool = None, save_audio_path: Optional[str] = None):
+    def speak(self, text: str, language: Optional[str] = None, human_like: Optional[bool] = None, save_audio_path: Optional[str] = None):
         """Enhanced speak method with optional barge-in monitoring and audio saving."""
         self.set_state(SystemState.SPEAKING)
         interrupted = False
@@ -5749,6 +7593,7 @@ class JarvisMarkIEnhanced:
 
         if (
             self.config.get('interrupt_enabled', True)
+            and self.config.get('barge_in_enabled', False)
             and self.audio_engine
             and self.audio_engine.available
         ):
@@ -5761,9 +7606,12 @@ class JarvisMarkIEnhanced:
             barge_thread = threading.Thread(target=_watch_barge_in, daemon=True)
             barge_thread.start()
 
-        self.enhanced_speech_manager.speak(text, language, human_like, save_audio_path=save_audio_path)
-        if barge_thread and barge_thread.is_alive():
-            barge_thread.join(timeout=0.2)
+        try:
+            self.enhanced_speech_manager.speak(text, language, human_like, save_audio_path=save_audio_path)
+            if barge_thread and barge_thread.is_alive():
+                barge_thread.join(timeout=0.2)
+        finally:
+            self._last_tts_end_time = time.time()
 
         if interrupted:
             self.set_state(SystemState.INTERRUPTED)
@@ -5812,7 +7660,21 @@ class JarvisMarkIEnhanced:
         min_conf = float(self.config.get('min_stt_confidence', 0.45))
 
         try:
-            raw_res = self.recognizer.recognize_google(audio, language=stt_lang, show_all=True)
+            raw_res = None
+            openai_key = (self.config.get('openai_api_key', '') or os.environ.get('OPENAI_API_KEY', '')).strip()
+            stt_mode = str(self.config.get('stt_engine', 'auto')).lower()
+            if stt_mode == 'whisper' or (stt_mode == 'auto' and openai_key):
+                try:
+                    if hasattr(self.recognizer, 'recognize_whisper_api') and openai_key:
+                        raw_res = self.recognizer.recognize_whisper_api(audio, api_key=openai_key)
+                    elif hasattr(self.recognizer, 'recognize_whisper'):
+                        raw_res = self.recognizer.recognize_whisper(audio)
+                except Exception as w_exc:
+                    logger.debug(f"Whisper STT fallback to Google ({w_exc})")
+                    raw_res = None
+
+            if raw_res is None:
+                raw_res = getattr(self.recognizer, 'recognize_google')(audio, language=stt_lang, show_all=True)
             rec_ms = (time.perf_counter() - t0) * 1000.0
 
             text = None
@@ -5917,7 +7779,7 @@ class JarvisMarkIEnhanced:
         self.speak("Keeping JARVIS online, sir.", language="en")
         return False
 
-    def listen(self, timeout: float = None) -> Optional[str]:
+    def listen(self, timeout: Optional[float] = None) -> Optional[str]:
         """Listen for voice input using VAD + pre-roll buffer with sr.Microphone fallback."""
         if not self.recognizer:
             return None
@@ -5926,6 +7788,10 @@ class JarvisMarkIEnhanced:
             timeout = self.config.get('listen_timeout', 5)
 
         self._cancel_event.clear()
+        # Brief post-TTS echo guard so JARVIS never hears the tail of its own voice
+        since_tts = time.time() - getattr(self, '_last_tts_end_time', 0.0)
+        if 0.0 <= since_tts < 0.35:
+            time.sleep(0.35 - since_tts)
         self.set_state(SystemState.LISTENING)
 
         try:
@@ -5934,7 +7800,7 @@ class JarvisMarkIEnhanced:
             if self.audio_engine and self.audio_engine.available:
                 audio = self.audio_engine.capture_utterance(
                     timeout=timeout,
-                    phrase_limit=self.config.get('phrase_time_limit', 15),
+                    phrase_limit=self.config.get('phrase_time_limit', 8),
                     on_speech_start=lambda: self.set_state(SystemState.USER_SPEAKING),
                     cancel_event=self._cancel_event,
                 )
@@ -5986,6 +7852,25 @@ class JarvisMarkIEnhanced:
                 return False
             text = (self._recognize_audio(audio) or "").lower()
             return any(v in text for v in variants)
+        except Exception:
+            return False
+
+    def listen_for_unmute(self) -> bool:
+        """Passive listener while muted: only triggers on explicit unmute voice commands."""
+        if not self.recognizer:
+            return False
+        unmute_phrases = ('unmute', 'un mute', 'bol sakte ho', 'chalu ho ja', 'jarvis start')
+        try:
+            audio = None
+            if self.audio_engine and self.audio_engine.available:
+                audio = self.audio_engine.capture_utterance(timeout=1.8, phrase_limit=3.0)
+            elif self.mic:
+                with self.mic as source:
+                    audio = self.recognizer.listen(source, timeout=1.8, phrase_limit=3)
+            if audio is None:
+                return False
+            text = (self._recognize_audio(audio) or "").lower()
+            return any(p in text for p in unmute_phrases)
         except Exception:
             return False
 
@@ -6066,7 +7951,8 @@ class JarvisMarkIEnhanced:
             self.last_user_language = detected_style
 
         self.context_memory.add_interaction(command)
-        cached = self.response_cache.get(command.strip().lower())
+        cache_key = re.sub(r'[.!?।,]+$', '', command.strip().lower()).strip()
+        cached = self.response_cache.get(cache_key)
         result = (cached() if callable(cached) else cached) if cached is not None else self.command_processor.process(command)
 
         if result == "SESSION_END":
@@ -6148,6 +8034,12 @@ class JarvisMarkIEnhanced:
         def _on_sent(sent: str):
             if sent and not self._cancel_event.is_set():
                 sentences_queued["count"] += 1
+                if hasattr(self.enhanced_speech_manager, 'synthesize_edge_tts_cached'):
+                    threading.Thread(
+                        target=self.enhanced_speech_manager.synthesize_edge_tts_cached,
+                        args=(sent, self.last_user_language),
+                        daemon=True,
+                    ).start()
                 sentence_q.put(sent)
 
         response = self.ai.query_stream(
@@ -6172,6 +8064,37 @@ class JarvisMarkIEnhanced:
         )
         self.set_state(SystemState.INTERRUPTED if interrupted_flag["value"] else SystemState.IDLE)
         return response, interrupted_flag["value"], metrics
+
+    def run_system_diagnostics(self, check_network: bool = True) -> str:
+        """Perform a diagnostic status check across all APIs, audio hardware, and modules."""
+        checks = []
+        checks.append(f"OS: {self.os_manager.os_info.system} {self.os_manager.os_info.release} (Python {self.os_manager.os_info.python_version})")
+
+        api_key = (self.config.get('api_key', '') or os.environ.get('OPENROUTER_API_KEY', '')).strip()
+        net_status = "skipped"
+        if check_network:
+            try:
+                r = requests.get("https://openrouter.ai/api/v1/models", timeout=2.5)
+                net_status = f"reachable (HTTP {r.status_code})"
+            except Exception as exc:
+                net_status = f"unreachable ({type(exc).__name__})"
+        checks.append(f"AI (OpenRouter): {'Key set' if api_key else 'OPENROUTER_API_KEY missing in .env'} | Network: {net_status}")
+
+        w_key = (self.config.get('weather_api_key', '') or os.environ.get('WEATHER_API_KEY', '')).strip()
+        checks.append(f"Weather API: {'Configured' if w_key else 'WEATHER_API_KEY not set'}")
+
+        eleven_key = (self.config.get('elevenlabs_api_key', '') or os.environ.get('ELEVENLABS_API_KEY', '')).strip()
+        voices = self.enhanced_speech_manager.get_available_voices()
+        checks.append(f"TTS: {len(voices)} local voice(s) ({', '.join(voices[:2])}) | ElevenLabs: {'Configured' if eleven_key else 'Off (using local/gTTS)'}")
+
+        mic_ok = self.mic is not None
+        ae_ok = bool(self.audio_engine and self.audio_engine.available)
+        checks.append(f"Audio/Mic: {'Ready' if mic_ok else 'Unavailable (Text Mode)'} | VAD/Clap: {'Armed' if ae_ok else 'Off'}")
+
+        tw_ok = bool((self.config.get('twilio_account_sid', '') or os.environ.get('TWILIO_ACCOUNT_SID', '')).strip())
+        checks.append(f"Media: yt-dlp={'OK' if YOUTUBE_DL_AVAILABLE else 'Missing'}, VLC={'OK' if VLC_AVAILABLE else 'Browser fallback'} | Twilio VOIP: {'Configured' if tw_ok else 'Off (WhatsApp mode)'}")
+
+        return "System Diagnostics Report, sir:\n" + "\n".join(f"- {c}" for c in checks)
 
     def get_startup_greeting(self) -> str:
         """Return a natural, single startup greeting reflecting actual readiness."""

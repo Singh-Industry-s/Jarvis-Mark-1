@@ -46,6 +46,9 @@ build/
 *.dmg
 *.pkg
 *.app
+*.gguf
+*.mp4
+ollama/
 
 # IDE
 .vscode/

@@ -1,0 +1,9 @@
+search-path = [
+    ".",
+    "MAIN_JARVIS_SOFTWARE",
+    "MAIN_JARVIS_SOFTWARE/src",
+]
+python-interpreter = ".venv/Scripts/python.exe"
+
+[errors]
+untyped-import = false

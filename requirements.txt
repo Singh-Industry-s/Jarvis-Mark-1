@@ -17,4 +17,9 @@ pygame>=2.5.0
 yt-dlp>=2023.10.13
 python-vlc>=3.0.18
 gtts>=2.3.2
-simpleaudio>=1.0.4
+edge-tts>=6.1.0
+pypdf>=4.0.0
+imageio>=2.31.0
+pytube>=15.0.0
+geocoder>=1.38.1
+simpleaudio>=1.0.4; sys_platform != "win32"

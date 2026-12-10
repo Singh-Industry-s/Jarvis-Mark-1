@@ -1,15 +1,25 @@
 """
 JARVIS MARK I - ULTIMATE EDITION WITH MUSIC & ENHANCED VOICE
 Created by Singh Industries - Engineered by Mr. Prabhnoor Singh
-✅ YouTube Music Player | ✅ Human-Like Voice | ✅ Multi-Language TTS
-✅ All Original Features Preserved | ✅ Speech/TTS System Fixed
+ YouTube Music Player |  Human-Like Voice |  Multi-Language TTS
+All Original Features Preserved |  Speech/TTS System Fixed
 """
 
 from concurrent.futures import ThreadPoolExecutor
 import ast
 import os
+import sys
 import socket
 import time
+
+# Ensure UTF-8 console output on Windows so multilingual text/emojis never raise UnicodeEncodeError
+for _stream_name in ("stdout", "stderr"):
+    _stream = getattr(sys, _stream_name, None)
+    if _stream is not None and hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
 import threading
 import requests
 import urllib3.util.connection as _urllib3_cn
@@ -37,20 +47,59 @@ from collections import deque
 import queue
 import tempfile
 
-# Load environment variables from .env file
+# Load environment variables from .env file (works regardless of current working directory)
+_ENV_CANDIDATES = (
+    Path(__file__).resolve().parent / '.env',
+    Path(__file__).resolve().parent.parent / '.env',
+    Path(__file__).resolve().parents[2] / '.env',
+)
 try:
     from dotenv import load_dotenv
+    for _env_path in _ENV_CANDIDATES:
+        if _env_path.exists():
+            load_dotenv(dotenv_path=_env_path, override=False)
     load_dotenv()
 except ImportError:
     # Fallback: manually parse .env from module dir or parent root if python-dotenv not installed
-    for _env_path in (Path(__file__).parent / '.env', Path(__file__).parent.parent / '.env'):
+    for _env_path in _ENV_CANDIDATES:
         if _env_path.exists():
-            with open(_env_path) as _env_f:
+            with open(_env_path, encoding='utf-8') as _env_f:
                 for _line in _env_f:
                     _line = _line.strip()
                     if _line and not _line.startswith('#') and '=' in _line:
                         _key, _val = _line.split('=', 1)
                         os.environ.setdefault(_key.strip(), _val.strip().strip('"').strip("'"))
+
+
+def save_env_var(key: str, value: str) -> Path:
+    """Persist an environment variable cleanly into the project .env file."""
+    project_root = Path(__file__).resolve().parent.parent
+    env_path = project_root / ".env"
+    example_path = project_root / ".env.example"
+    if not env_path.exists() and example_path.exists():
+        env_path.write_text(example_path.read_text(encoding="utf-8"), encoding="utf-8")
+
+    lines = env_path.read_text(encoding="utf-8").splitlines() if env_path.exists() else []
+    clean_val = (value or "").strip()
+    updated = False
+    new_lines: List[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and "=" in line:
+            existing_key = line.split("=", 1)[0].strip()
+            if existing_key == key:
+                new_lines.append(f"{key}={clean_val}")
+                updated = True
+                continue
+        new_lines.append(line)
+    if not updated:
+        new_lines.append(f"{key}={clean_val}")
+    env_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+    if clean_val:
+        os.environ[key] = clean_val
+    else:
+        os.environ.pop(key, None)
+    return env_path
 
 # ============================================================================
 # OPTIONAL IMPORTS WITH FALLBACKS
@@ -65,12 +114,12 @@ except ImportError:
 try:
     import vlc # type: ignore
     VLC_AVAILABLE = True
-except ImportError:
+except Exception:
     VLC_AVAILABLE = False
-    print("⚠️ python-vlc not installed. Local playback limited.")
+    print("⚠️ python-vlc/libvlc not available. Local playback will use built-in/browser fallback.")
 
 try:
-    from pytube import YouTube
+    from pytube import YouTube # type: ignore
     PYTUBE_AVAILABLE = True
 except ImportError:
     PYTUBE_AVAILABLE = False
@@ -109,11 +158,17 @@ except ImportError:
     print("⚠️ gTTS not installed. Enhanced TTS features limited.")
 
 try:
-    import simpleaudio as sa
+    import importlib as _importlib
+    sa = _importlib.import_module("simpleaudio")
     PLAYSOUND_AVAILABLE = True
 except ImportError:
-    PLAYSOUND_AVAILABLE = False
-    print("⚠️ simpleaudio not installed. Audio playback limited.")
+    try:
+        import pygame # type: ignore
+        PLAYSOUND_AVAILABLE = True
+    except ImportError:
+        PLAYSOUND_AVAILABLE = platform.system().lower() == "windows"
+        if not PLAYSOUND_AVAILABLE:
+            print("⚠️ simpleaudio not installed. Audio playback limited.")
 
 # ============================================================================
 # LOGGING SETUP
@@ -122,7 +177,7 @@ logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
     handlers=[
-        logging.FileHandler('jarvis_ultimate.log'),
+        logging.FileHandler('jarvis_ultimate.log', encoding='utf-8'),
         logging.StreamHandler()
     ]
 )
@@ -263,6 +318,13 @@ class ConfigManager:
             "model": "openai/gpt-4o-mini",
             "weather_api_key": os.environ.get("WEATHER_API_KEY", ""),
             "weather_api_host": "weatherapi-com.p.rapidapi.com",
+            "elevenlabs_api_key": os.environ.get("ELEVENLABS_API_KEY", ""),
+            "elevenlabs_voice_id": os.environ.get("ELEVENLABS_VOICE_ID", "pNInz6obpgDQGcFmaJgB"),
+            "openai_api_key": os.environ.get("OPENAI_API_KEY", ""),
+            "stt_engine": "auto",
+            "twilio_account_sid": os.environ.get("TWILIO_ACCOUNT_SID", ""),
+            "twilio_auth_token": os.environ.get("TWILIO_AUTH_TOKEN", ""),
+            "twilio_from_number": os.environ.get("TWILIO_FROM_NUMBER", ""),
             "language": "en",
             "language_mode": "auto",
             "auto_detect_language": True,
@@ -324,12 +386,13 @@ class ConfigManager:
             "barge_in_enabled": True,
         }
         
+        _secret_keys = {"api_key", "weather_api_key", "elevenlabs_api_key", "openai_api_key", "twilio_account_sid", "twilio_auth_token"}
         if self.config_file.exists():
             try:
-                with open(self.config_file, 'r') as f:
+                with open(self.config_file, 'r', encoding='utf-8') as f:
                     file_config = json.load(f)
                     for key, value in file_config.items():
-                        if key not in ["api_key", "weather_api_key"]:
+                        if key not in _secret_keys:
                             if key == "model" and value in ("google/gemini-2.5-flash", "google/gemini-2.0-flash-exp:free"):
                                 value = "openai/gpt-4o-mini"
                             default_config[key] = value
@@ -349,10 +412,11 @@ class ConfigManager:
             self._save_config()
     
     def _save_config(self):
+        _secret_keys = {"api_key", "weather_api_key", "elevenlabs_api_key", "openai_api_key", "twilio_account_sid", "twilio_auth_token"}
         save_config = {k: v for k, v in self.config.items() 
-                      if k not in ["api_key", "weather_api_key"]}
+                      if k not in _secret_keys}
         try:
-            with open(self.config_file, 'w') as f:
+            with open(self.config_file, 'w', encoding='utf-8') as f:
                 json.dump(save_config, f, indent=2)
         except Exception as e:
             logger.error(f"Error saving config: {e}")
@@ -467,7 +531,7 @@ class ContextMemory:
     def _redact_secrets(cls, text: Optional[str]) -> Optional[str]:
         if not text:
             return text
-        cleaned = str(text)
+        cleaned = text
         for pat in cls._SECRET_PATTERNS:
             cleaned = pat.sub("[REDACTED]", cleaned)
         return cleaned
@@ -499,7 +563,7 @@ class ContextMemory:
                 "shortcuts": dict(self.user_shortcuts),
             }
 
-    def add_interaction(self, command: str, target: str = None, result: str = None):
+    def add_interaction(self, command: str, target: Optional[str] = None, result: Optional[str] = None):
         with self._lock:
             safe_cmd = self._redact_secrets(command) or ""
             safe_target = self._redact_secrets(target)
@@ -669,7 +733,7 @@ class DataManager:
         
         if self.data_file.exists():
             try:
-                with open(self.data_file, 'r') as f:
+                with open(self.data_file, 'r', encoding='utf-8') as f:
                     loaded = json.load(f)
                     if isinstance(loaded, dict):
                         loaded_stats = loaded.get("stats") if isinstance(loaded.get("stats"), dict) else {}
@@ -713,7 +777,7 @@ class DataManager:
             try:
                 self._touch_stats()
                 temp_file = self.data_file.with_suffix('.tmp')
-                with open(temp_file, 'w') as f:
+                with open(temp_file, 'w', encoding='utf-8') as f:
                     json.dump(self.data, f, indent=2)
                 temp_file.replace(self.data_file)
                 self._dirty = False
@@ -738,7 +802,7 @@ class DataManager:
             self._dirty = True
             self.save()
     
-    def log_music(self, title: str, artist: str = None):
+    def log_music(self, title: str, artist: Optional[str] = None):
         with self._lock:
             self.data.setdefault("music_history", []).append({
                 "title": title,
@@ -1147,7 +1211,6 @@ class YouTubeMusicController:
             self.cache_dir = Path(tempfile.gettempdir()) / "jarvis_music_cache"
             self.cache_dir.mkdir(parents=True, exist_ok=True)
     
-    @safe_execution
     def search_youtube(self, query: str, max_results: int = 5) -> List[Dict[str, Any]]:
         """Search YouTube quickly via IPv4 HTML ytInitialData (~1s), falling back to yt-dlp."""
         import urllib.parse
@@ -1214,7 +1277,7 @@ class YouTubeMusicController:
             return []
     
     def _open_in_browser(self, url: str) -> bool:
-        """Open URL in Chrome if available, else Safari, else default browser."""
+        """Open URL in Chrome if available, else Safari/Edge/default browser."""
         try:
             if platform.system() == 'Darwin':
                 for browser in ('Google Chrome', 'Safari'):
@@ -1229,7 +1292,6 @@ class YouTubeMusicController:
 
     @safe_execution
     def play_youtube(self, url_or_query: str, audio_only: bool = True) -> str:
-        """Play YouTube video or audio"""
         """Play YouTube video or audio with intelligent browser auto-play fallback."""
         import urllib.parse
         query_clean = (url_or_query or "").strip()
@@ -1239,9 +1301,6 @@ class YouTubeMusicController:
         try:
             title = query_clean
             artist = "YouTube"
-            # If it's a query, search first
-            if not url_or_query.startswith(('http://', 'https://', 'www.')):
-                results = self.search_youtube(url_or_query, max_results=1)
             if not query_clean.startswith(('http://', 'https://', 'www.')):
                 results = self.search_youtube(query_clean, max_results=3)
                 if results:
@@ -1250,28 +1309,24 @@ class YouTubeMusicController:
                     title = results[0]['title']
                     artist = results[0]['uploader']
                 else:
-                    return f"No results found for '{url_or_query}', sir."
                     search_url = f"https://www.youtube.com/results?search_query={urllib.parse.quote(query_clean)}"
                     self._open_in_browser(search_url)
                     return f"Opened YouTube search for {query_clean} in your browser, sir."
             else:
-                title = "Unknown"
-                artist = "Unknown"
-            
+                title = "YouTube Media"
+                artist = "YouTube"
                 url_or_query = query_clean
 
             # Stop any current playback
             self.stop()
-            
 
             # Log music
             self.data_manager.log_music(title, artist)
-            
 
             # If VLC isn't available, open the direct watch URL in browser so YouTube auto-plays it
             if not self.vlc_player or not YOUTUBE_DL_AVAILABLE:
                 self._open_in_browser(url_or_query)
-                self.current_media = MediaItem(title=title, artist=artist, url=url_or_query, media_type=MediaType.YOUTUBE_VIDEO)
+                self.current_media = MediaItem(title=title, artist=artist, url=url_or_query, media_type=MediaType.VIDEO)
                 self.is_playing = True
                 return f"Playing {title} on YouTube in your browser, sir."
 
@@ -1285,74 +1340,64 @@ class YouTubeMusicController:
                 'extractor_args': {'youtube': {'player_client': ['android', 'web']}},
                 'outtmpl': str(self.cache_dir / '%(title)s.%(ext)s'),
             }
-            
-            # Extract video info (if VLC isn't available or extraction fails, open directly in browser)
-            if not self.vlc_player:
-                webbrowser.open(url_or_query)
-                return f"Playing in browser: {title} by {artist}, sir."
 
             try:
                 with youtube_dl.YoutubeDL(ydl_opts) as ydl:
                     info = ydl.extract_info(url_or_query, download=False)
             except Exception:
-                webbrowser.open(url_or_query)
-                return f"Playing in browser: {title} by {artist}, sir."
                 self._open_in_browser(url_or_query)
-                self.current_media = MediaItem(title=title, artist=artist, url=url_or_query, media_type=MediaType.YOUTUBE_VIDEO)
+                self.current_media = MediaItem(title=title, artist=artist, url=url_or_query, media_type=MediaType.VIDEO)
                 self.is_playing = True
                 return f"Playing {title} on YouTube in your browser, sir."
-                
-                if not info:
-                    return "Could not retrieve video information, sir."
-                
-                # Get title and artist from info if available
-                title = info.get('title', title)
-                artist = info.get('uploader', artist)
-                
-                # Create media item
-                self.current_media = MediaItem(
-                    title=title,
-                    url=url_or_query,
-                    media_type=MediaType.MUSIC if audio_only else MediaType.VIDEO,
-                    duration=info.get('duration', 0),
-                    artist=artist,
-                    thumbnail=info.get('thumbnail', '')
-                )
-                
-                # Get direct URL for streaming
-                if audio_only and self.vlc_player:
-                    # Try to get stream URL
-                    try:
-                        format_url = info.get('url')
-                        if format_url:
-                            # Play with VLC
-                            media = self.vlc_instance.media_new(format_url)
-                            self.vlc_player.set_media(media)
-                            self.vlc_player.audio_set_volume(self.volume)
-                            self.vlc_player.play()
-                            self.is_playing = True
-                            
-                            # Start playback monitoring thread
-                            self.playback_thread = threading.Thread(
-                                target=self._monitor_playback,
-                                daemon=True
-                            )
-                            self.playback_thread.start()
-                            
-                            duration_str = ""
-                            if self.current_media.duration:
-                                minutes = self.current_media.duration // 60
-                                seconds = self.current_media.duration % 60
-                                duration_str = f" ({minutes}:{seconds:02d})"
-                            
-                            return f"Now playing: {title} by {artist}{duration_str}, sir."
-                    except Exception:
-                        pass  # Fall through to browser method
-                
-                # Fallback: Open in browser
-                webbrowser.open(url_or_query)
-                return f"Playing in browser: {title} by {artist}, sir."
-        
+
+            if not info:
+                self._open_in_browser(url_or_query)
+                self.current_media = MediaItem(title=title, artist=artist, url=url_or_query, media_type=MediaType.VIDEO)
+                self.is_playing = True
+                return f"Playing {title} on YouTube in your browser, sir."
+
+            title = str(info.get('title') or title)
+            artist = str(info.get('uploader') or artist)
+
+            self.current_media = MediaItem(
+                title=title,
+                url=url_or_query,
+                media_type=MediaType.MUSIC if audio_only else MediaType.VIDEO,
+                duration=info.get('duration', 0),
+                artist=artist,
+                thumbnail=info.get('thumbnail', '')
+            )
+
+            if audio_only and self.vlc_player:
+                try:
+                    format_url = info.get('url')
+                    if format_url:
+                        media = self.vlc_instance.media_new(format_url)
+                        self.vlc_player.set_media(media)
+                        self.vlc_player.audio_set_volume(self.volume)
+                        self.vlc_player.play()
+                        self.is_playing = True
+
+                        self.playback_thread = threading.Thread(
+                            target=self._monitor_playback,
+                            daemon=True
+                        )
+                        self.playback_thread.start()
+
+                        duration_str = ""
+                        if self.current_media.duration:
+                            minutes = self.current_media.duration // 60
+                            seconds = self.current_media.duration % 60
+                            duration_str = f" ({minutes}:{seconds:02d})"
+
+                        return f"Now playing: {title} by {artist}{duration_str}, sir."
+                except Exception:
+                    pass  # Fall through to browser method
+
+            self._open_in_browser(url_or_query)
+            self.is_playing = True
+            return f"Playing in browser: {title} by {artist}, sir."
+
         except Exception as e:
             logger.error(f"Play YouTube error: {e}")
             return f"Error playing media: {str(e)}"
@@ -1363,7 +1408,7 @@ class YouTubeMusicController:
             if self.vlc_player:
                 try:
                     state = self.vlc_player.get_state()
-                    if state == vlc.State.Ended:
+                    if state == getattr(vlc.State, 'Ended', None):
                         self.is_playing = False
                         self._play_next()
                 except Exception:
@@ -1382,8 +1427,36 @@ class YouTubeMusicController:
                     break
     
     def _control_external_player(self, action: str) -> Optional[str]:
-        """Control Spotify or Apple Music on macOS if running."""
-        if platform.system() != 'Darwin':
+        """Control Spotify, Apple Music (macOS), or running media player on Windows."""
+        sys_name = platform.system()
+        if sys_name == 'Windows':
+            media_procs = {'spotify.exe', 'vlc.exe', 'wmplayer.exe', 'music.ui.exe'}
+            running = set()
+            for proc in psutil.process_iter(['name']):
+                try:
+                    nm = (proc.info.get('name') or '').lower()
+                    if nm in media_procs:
+                        running.add(nm)
+                except Exception:
+                    continue
+            if not running:
+                return None
+            key_map = {
+                'pause': 'playpause',
+                'resume': 'playpause',
+                'play': 'playpause',
+                'next': 'nexttrack',
+                'previous': 'prevtrack',
+            }
+            vk = key_map.get(action)
+            if not vk:
+                return None
+            try:
+                pyautogui.press(vk)
+                return f"Media {action} executed, sir."
+            except Exception:
+                return None
+        if sys_name != 'Darwin':
             return None
         action_map = {
             'pause': 'pause',
@@ -1478,6 +1551,17 @@ class YouTubeMusicController:
                 return "Playing Spotify, sir."
             except Exception as e:
                 logger.warning(f"Spotify playback failed, falling back to YouTube: {e}")
+        elif platform.system() == 'Windows':
+            appdata_spotify = Path(os.environ.get('APPDATA', '')) / 'Spotify' / 'Spotify.exe'
+            local_pkgs = Path(os.environ.get('LOCALAPPDATA', '')) / 'Packages'
+            store_spotify = any(local_pkgs.glob('SpotifyAB.SpotifyMusic*')) if local_pkgs.exists() else False
+            if appdata_spotify.exists() or store_spotify:
+                try:
+                    uri = f"spotify:search:{urllib.parse.quote(clean_q)}" if clean_q else "spotify:"
+                    os.startfile(uri)
+                    return f"Opening Spotify for {clean_q}, sir." if clean_q else "Opening Spotify, sir."
+                except Exception as e:
+                    logger.warning(f"Windows Spotify playback failed, falling back to YouTube: {e}")
 
         # Priority fallback: Spotify unavailable -> YouTube -> Browser
         if clean_q:
@@ -1486,7 +1570,7 @@ class YouTubeMusicController:
 
     @safe_execution
     def play_local_file(self, filepath: str) -> str:
-        """Play a local audio file via VLC or macOS afplay."""
+        """Play a local audio file via VLC, pygame.mixer, Windows default player, or macOS afplay."""
         p = Path(filepath).expanduser()
         if not p.exists() or not p.is_file():
             return f"Audio file not found: {filepath}"
@@ -1495,8 +1579,29 @@ class YouTubeMusicController:
             self.vlc_player.set_media(media)
             self.vlc_player.play()
             self.is_playing = True
-            self.current_media = MediaItem(title=p.stem, url=str(p), media_type=MediaType.LOCAL_AUDIO)
+            self.current_media = MediaItem(title=p.stem, url=str(p), media_type=MediaType.MUSIC)
             return f"Playing local file: {p.name}, sir."
+        if platform.system() == 'Windows':
+            if p.suffix.lower() in ('.mp3', '.wav', '.ogg'):
+                try:
+                    import pygame
+                    if not pygame.mixer.get_init():
+                        pygame.mixer.init()
+                    pygame.mixer.music.load(str(p))
+                    pygame.mixer.music.set_volume(self.volume / 100.0)
+                    pygame.mixer.music.play()
+                    self.is_playing = True
+                    self.current_media = MediaItem(title=p.stem, url=str(p), media_type=MediaType.MUSIC)
+                    return f"Playing local file: {p.name}, sir."
+                except Exception:
+                    pass
+            try:
+                os.startfile(str(p))
+                self.is_playing = True
+                self.current_media = MediaItem(title=p.stem, url=str(p), media_type=MediaType.MUSIC)
+                return f"Playing local file: {p.name}, sir."
+            except Exception as e:
+                logger.debug(f"Windows local file play failed: {e}")
         if platform.system() == 'Darwin' and shutil.which('afplay'):
             subprocess.Popen(['afplay', str(p)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             self.is_playing = True
@@ -1509,6 +1614,12 @@ class YouTubeMusicController:
         self.stop_event.set()
         if self.vlc_player:
             self.vlc_player.stop()
+        try:
+            import pygame
+            if pygame.mixer.get_init() and pygame.mixer.music.get_busy():
+                pygame.mixer.music.stop()
+        except Exception:
+            pass
         self.is_playing = False
         self.current_media = None
         self.stop_event.clear()
@@ -1522,6 +1633,12 @@ class YouTubeMusicController:
         self.config.set('music_volume', volume)
         if self.vlc_player:
             self.vlc_player.audio_set_volume(volume)
+        try:
+            import pygame
+            if pygame.mixer.get_init():
+                pygame.mixer.music.set_volume(volume / 100.0)
+        except Exception:
+            pass
         return f"Volume set to {volume}%, sir."
     
     @safe_execution
@@ -1687,7 +1804,8 @@ class EnhancedSpeechManager:
                 rate = 185 if self.human_like_mode else 200
                 self.tts_engine.setProperty('rate', rate)
                 self.tts_engine.setProperty('volume', 0.95)
-                voices = self.tts_engine.getProperty('voices')
+                raw_voices = self.tts_engine.getProperty('voices')
+                voices = list(raw_voices) if isinstance(raw_voices, (list, tuple)) else []
                 # Filter out female voices strictly
                 self.available_voices = {
                     i: {'id': v.id, 'name': v.name, 'gender': 'male'}
@@ -1700,11 +1818,17 @@ class EnhancedSpeechManager:
                     if any(pref.lower() in voice['name'].lower() for pref in preferred_voices):
                         selected_voice = voice['id']
                         break
+                first_male_id = ''
                 if selected_voice:
                     self.tts_engine.setProperty('voice', selected_voice)
                 elif self.available_voices:
                     first_male = next(iter(self.available_voices.values()))
-                    self.tts_engine.setProperty('voice', first_male['id'])
+                    first_male_id = first_male['id']
+                    self.tts_engine.setProperty('voice', first_male_id)
+                self.current_voice = next(
+                    (v['name'] for v in self.available_voices.values() if v['id'] == (selected_voice or first_male_id)),
+                    'David'
+                )
                 print(f"✓ Windows Male TTS initialized with {len(self.available_voices)} male voices")
             except Exception as e:
                 logger.error(f"TTS init error: {e}")
@@ -1766,10 +1890,9 @@ class EnhancedSpeechManager:
         self.config.set('human_like_voice', enabled)
         
         if enabled:
-            # Adjust parameters for more human-like speech
             if self.os_type == OSType.WINDOWS and self.tts_engine:
-                self.tts_engine.setProperty('rate', 220)  # Slower
-                self.tts_engine.setProperty('volume', 0.9)
+                self.tts_engine.setProperty('rate', 185)
+                self.tts_engine.setProperty('volume', 0.95)
             return "Human-like speech mode activated, sir."
         else:
             if self.os_type == OSType.WINDOWS and self.tts_engine:
@@ -1831,6 +1954,47 @@ class EnhancedSpeechManager:
             return 'curious'
         return 'warm'
 
+    def _play_audio_pygame_interruptible(self, audio_path: str, timeout: float = 60.0) -> bool:
+        """Play MP3/WAV/OGG on Windows using pygame.mixer.music with immediate barge-in support."""
+        try:
+            import pygame
+            if not pygame.mixer.get_init():
+                pygame.mixer.init(frequency=44100, size=-16, channels=2, buffer=2048)
+            pygame.mixer.music.load(audio_path)
+            pygame.mixer.music.play()
+            start_t = time.time()
+            phase = 0.0
+            while pygame.mixer.music.get_busy():
+                if self._interrupted.is_set() or (time.time() - start_t) > timeout:
+                    pygame.mixer.music.stop()
+                    try:
+                        pygame.mixer.music.unload()
+                    except Exception:
+                        pass
+                    return False
+                if self.tts_level_callback:
+                    phase += 0.35
+                    level = 0.35 + 0.45 * abs(math.sin(phase)) * (0.7 + 0.3 * math.cos(phase * 1.7))
+                    try:
+                        self.tts_level_callback(min(1.0, max(0.1, level)))
+                    except Exception:
+                        pass
+                time.sleep(0.04)
+            try:
+                pygame.mixer.music.unload()
+            except Exception:
+                pass
+            return True
+        except Exception as e:
+            logger.debug(f"pygame audio playback failed ({e})")
+            return False
+        finally:
+            if self.tts_level_callback:
+                try:
+                    self.tts_level_callback(0.0)
+                except Exception:
+                    pass
+
     def _speak_gtts_interruptible(self, text: str, lang: str = 'hi', save_audio_path: Optional[str] = None) -> bool:
         """Synthesize and play speech via gTTS + system player with immediate barge-in support."""
         if not GTTS_AVAILABLE:
@@ -1854,6 +2018,10 @@ class EnhancedSpeechManager:
 
             if self._interrupted.is_set():
                 return False
+
+            if self.os_type == OSType.WINDOWS:
+                if self._play_audio_pygame_interruptible(tmp_path, timeout=60.0):
+                    return True
 
             players = (
                 [['afplay', tmp_path]]
@@ -1881,7 +2049,160 @@ class EnhancedSpeechManager:
                 except OSError:
                     pass
 
-    def speak(self, text: str, language: str = None, human_like: bool = None, save_audio_path: Optional[str] = None):
+    def _speak_elevenlabs_interruptible(self, text: str, api_key: str, save_audio_path: Optional[str] = None) -> bool:
+        """Synthesize natural neural speech via ElevenLabs API when ELEVENLABS_API_KEY is configured."""
+        voice_id = (self.config.get('elevenlabs_voice_id', '') or os.environ.get('ELEVENLABS_VOICE_ID', 'pNInz6obpgDQGcFmaJgB')).strip()
+        tmp_path = None
+        keep_file = bool(save_audio_path)
+        try:
+            url = f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}"
+            resp = requests.post(
+                url,
+                headers={"xi-api-key": api_key, "Content-Type": "application/json", "Accept": "audio/mpeg"},
+                json={"text": text, "model_id": "eleven_multilingual_v2"},
+                timeout=10,
+            )
+            if resp.status_code != 200 or not resp.content:
+                return False
+            if save_audio_path:
+                out_p = Path(save_audio_path).with_suffix('.mp3')
+                out_p.parent.mkdir(parents=True, exist_ok=True)
+                out_p.write_bytes(resp.content)
+                tmp_path = str(out_p)
+                self.last_audio_path = tmp_path
+            else:
+                with tempfile.NamedTemporaryFile(suffix='.mp3', delete=False) as tmp:
+                    tmp.write(resp.content)
+                    tmp_path = tmp.name
+
+            if self._interrupted.is_set():
+                return False
+            if self.os_type == OSType.WINDOWS:
+                return self._play_audio_pygame_interruptible(tmp_path, timeout=60.0)
+            players = [['afplay', tmp_path]] if self.os_type == OSType.DARWIN else [['mpv', '--no-video', '--really-quiet', tmp_path], ['ffplay', '-nodisp', '-autoexit', '-loglevel', 'quiet', tmp_path]]
+            for cmd in players:
+                try:
+                    self._run_interruptible_process(cmd, timeout=60.0)
+                    return True
+                except FileNotFoundError:
+                    continue
+            return False
+        except Exception as e:
+            logger.debug(f"ElevenLabs fallback to local TTS ({e})")
+            return False
+        finally:
+            if tmp_path and not keep_file:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
+    def _speak_windows_sapi(self, text: str, save_audio_path: Optional[str] = None) -> bool:
+        """Speak text on Windows using thread-local SAPI.SpVoice async playback with instant barge-in."""
+        com_inited = False
+        pythoncom = None
+        try:
+            import pythoncom as _pythoncom  # type: ignore
+            _pythoncom.CoInitialize()
+            pythoncom = _pythoncom
+            com_inited = True
+        except Exception:
+            pass
+
+        try:
+            import win32com.client  # type: ignore
+            voice = win32com.client.Dispatch("SAPI.SpVoice")
+
+            # Enforce male-only voice selection matching current_voice / tts_engine setting
+            selected_name = getattr(self, 'current_voice', '') or ''
+            try:
+                tokens = voice.GetVoices()
+                chosen_tok = None
+                for i in range(tokens.Count):
+                    tok = tokens.Item(i)
+                    desc = tok.GetDescription() or ""
+                    if any(f in desc.lower() for f in self.MALE_VOICE_BLOCKLIST):
+                        continue
+                    if selected_name and selected_name.lower() in desc.lower():
+                        chosen_tok = tok
+                        break
+                    if chosen_tok is None:
+                        chosen_tok = tok
+                if chosen_tok is not None:
+                    voice.Voice = chosen_tok
+            except Exception:
+                pass
+
+            # Map WPM rate (140..220) to SAPI Rate (-4..4) and volume (0..1 -> 0..100)
+            wpm = int(self.config.get('tts_rate', 192))
+            vol = 0.95
+            if self.tts_engine is not None:
+                try:
+                    eng_rate = self.tts_engine.getProperty('rate')
+                    if isinstance(eng_rate, (int, float)):
+                        wpm = int(eng_rate)
+                    eng_vol = self.tts_engine.getProperty('volume')
+                    if isinstance(eng_vol, (int, float)):
+                        vol = float(eng_vol)
+                except Exception:
+                    pass
+            sapi_rate = max(-10, min(10, round((wpm - 185) / 15.0)))
+            voice.Rate = sapi_rate
+            voice.Volume = max(0, min(100, round(vol * 100)))
+
+            if save_audio_path:
+                try:
+                    out_wav = Path(save_audio_path).with_suffix('.wav')
+                    out_wav.parent.mkdir(parents=True, exist_ok=True)
+                    fs = win32com.client.Dispatch("SAPI.SpFileStream")
+                    fs.Open(str(out_wav), 3)  # SSFMCreateForWrite
+                    orig_stream = voice.AudioOutputStream
+                    voice.AudioOutputStream = fs
+                    voice.Speak(text, 0)
+                    fs.Close()
+                    voice.AudioOutputStream = orig_stream
+                    self.last_audio_path = str(out_wav)
+                except Exception as exc:
+                    logger.debug(f"Windows WAV save skipped ({exc})")
+
+            if self._interrupted.is_set():
+                return False
+
+            # SVSFlagsAsync = 1; poll WaitUntilDone(35) so barge-in & level callback stay responsive
+            voice.Speak(text, 1)
+            phase = 0.0
+            start_t = time.time()
+            while not voice.WaitUntilDone(35):
+                if self._interrupted.is_set() or (time.time() - start_t) > 60.0:
+                    try:
+                        voice.Speak("", 2)  # SVSFPurgeBeforeSpeak
+                    except Exception:
+                        pass
+                    return False
+                if self.tts_level_callback:
+                    phase += 0.35
+                    level = 0.35 + 0.45 * abs(math.sin(phase)) * (0.7 + 0.3 * math.cos(phase * 1.7))
+                    try:
+                        self.tts_level_callback(min(1.0, max(0.1, level)))
+                    except Exception:
+                        pass
+            return True
+        except Exception as e:
+            logger.error(f"Windows SAPI TTS error: {e}")
+            return False
+        finally:
+            if self.tts_level_callback:
+                try:
+                    self.tts_level_callback(0.0)
+                except Exception:
+                    pass
+            if com_inited and pythoncom is not None:
+                try:
+                    pythoncom.CoUninitialize()
+                except Exception:
+                    pass
+
+    def speak(self, text: str, language: Optional[str] = None, human_like: Optional[bool] = None, save_audio_path: Optional[str] = None):
         """Interruptible, expressive male-voice speak with audio persistence & English/Hindi/Hinglish routing."""
         if not text:
             return
@@ -1915,22 +2236,19 @@ class EnhancedSpeechManager:
             try:
                 self.is_speaking = True
 
-                # WINDOWS TTS
-                if self.os_type == OSType.WINDOWS and self.tts_engine:
+                # Optional ElevenLabs neural TTS (if ELEVENLABS_API_KEY is configured)
+                eleven_key = (self.config.get('elevenlabs_api_key', '') or os.environ.get('ELEVENLABS_API_KEY', '')).strip()
+                if eleven_key and language == 'en' and self._speak_elevenlabs_interruptible(processed_text, eleven_key, save_audio_path):
+                    return
+
+                # WINDOWS TTS (thread-safe SAPI5 async + gTTS/pygame for Hindi/Hinglish/Punjabi)
+                if self.os_type == OSType.WINDOWS:
                     try:
-                        if language in ('hi', 'hinglish') and self._speak_gtts_interruptible(processed_text, language, save_audio_path):
+                        is_indic = language in ('hi', 'hinglish', 'pa')
+                        if is_indic and self._speak_gtts_interruptible(processed_text, language, save_audio_path):
                             return
-                        if human_like:
-                            sentences = re.split(r'[.!?]+', processed_text)
-                            for sentence in sentences:
-                                if self._interrupted.is_set():
-                                    break
-                                if sentence.strip():
-                                    self.tts_engine.say(sentence.strip())
-                                    self.tts_engine.runAndWait()
-                        else:
-                            self.tts_engine.say(processed_text)
-                            self.tts_engine.runAndWait()
+                        spoken_win = self._transliterate_indic_to_roman(processed_text) if is_indic else processed_text
+                        self._speak_windows_sapi(spoken_win, save_audio_path=save_audio_path)
                     except Exception as e:
                         logger.error(f"Windows TTS error: {e}")
 
@@ -2173,11 +2491,18 @@ class EnhancedSpeechManager:
                     except Exception:
                         pass
                 self._active_process = None
-        if self.os_type == OSType.WINDOWS and self.tts_engine:
+        if self.os_type == OSType.WINDOWS:
             try:
-                self.tts_engine.stop()
+                import pygame
+                if pygame.mixer.get_init() and pygame.mixer.music.get_busy():
+                    pygame.mixer.music.stop()
             except Exception:
                 pass
+            if self.tts_engine:
+                try:
+                    self.tts_engine.stop()
+                except Exception:
+                    pass
         self.is_speaking = False
         if self.tts_level_callback:
             try:
@@ -2211,8 +2536,122 @@ class AIInterface:
         self.session.headers.update({
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
+            "HTTP-Referer": "https://github.com/singh-industries/jarvis-mark-1",
+            "X-Title": "JARVIS Mark I",
             "Connection": "keep-alive"
         })
+
+    def set_api_key(self, api_key: str, model: Optional[str] = None):
+        """Update OpenRouter API key and model live without restarting."""
+        clean_key = (api_key or "").strip()
+        self.api_key = clean_key
+        with self.config._lock:
+            self.config.config["api_key"] = clean_key
+        self.config.get.cache_clear()
+        if model and model.strip():
+            self.model = model.strip()
+            self.config.set("model", self.model)
+        if clean_key:
+            os.environ["OPENROUTER_API_KEY"] = clean_key
+        else:
+            os.environ.pop("OPENROUTER_API_KEY", None)
+        self._setup_session()
+
+    def verify_api_key(self, api_key: Optional[str] = None) -> Tuple[bool, str]:
+        """Verify an OpenRouter API key against /api/v1/auth/key."""
+        key_to_test = (api_key if api_key is not None else self.api_key or "").strip()
+        if not key_to_test:
+            return False, "No OPENROUTER_API_KEY provided."
+        try:
+            resp = requests.get(
+                "https://openrouter.ai/api/v1/auth/key",
+                headers={"Authorization": f"Bearer {key_to_test}"},
+                timeout=6,
+            )
+            if resp.status_code == 200:
+                return True, "OpenRouter API key verified and ready."
+            if resp.status_code == 401:
+                return False, "OpenRouter rejected the key (401 Unauthorized)."
+            return False, f"OpenRouter returned HTTP {resp.status_code}."
+        except Exception as e:
+            return False, f"Could not reach OpenRouter ({type(e).__name__})."
+
+    def _candidate_models(self) -> List[str]:
+        """Return ordered OpenRouter model candidates supporting both paid and free keys."""
+        raw = [
+            self.model,
+            "openai/gpt-4o-mini",
+            "openrouter/free",
+            "google/gemma-4-26b-a4b-it:free",
+            "nvidia/nemotron-3.5-lightning:free",
+            "meta-llama/llama-3.3-70b-instruct",
+            "qwen/qwen3.8-flash",
+            "openai/gpt-4.1-nano",
+        ]
+        seen = []
+        for m in raw:
+            if m and m not in seen:
+                seen.append(m)
+        return seen
+
+    def _offline_fallback(self, prompt: str, language_hint: str = "auto") -> str:
+        """Handle basic greetings, utilities, and public knowledge lookups when OpenRouter key is absent."""
+        pl = (prompt or "").strip().lower().strip(" .,!?")
+        if re.search(r'\b(how are you|how r u|kaise ho|kiddan|kya haal)\b', pl):
+            reply = "Running at peak performance, sir! All local systems are green. How can I help you today?"
+            self._append_turn(prompt, reply)
+            return reply
+        if any(w in pl for w in ("good morning", "good afternoon", "good evening", "good night")):
+            reply = f"Good {pl.split('good ', 1)[1].split()[0]}, sir! Ready whenever you are."
+            self._append_turn(prompt, reply)
+            return reply
+        if pl in {"thanks", "thank you", "thankyou", "shukriya", "dhanyawad"} or pl.startswith("thank"):
+            reply = "At your service anytime, sir."
+            self._append_turn(prompt, reply)
+            return reply
+        if "joke" in pl:
+            reply = random.choice([
+                "Why do programmers prefer dark mode? Because light attracts bugs, sir.",
+                "I told my CPU I needed a break, and it went into sleep mode without asking, sir.",
+                "There are 10 types of people in the world: those who understand binary and those who don't, sir.",
+            ])
+            self._append_turn(prompt, reply)
+            return reply
+        if any(p in pl for p in ("what can you do", "your features", "your capabilities", "help")):
+            reply = (
+                "I can open and control Windows apps, manage files & VS Code projects, play YouTube music, "
+                "check live weather & system health, set timers/notes/reminders, calculate math, take screenshots, "
+                "and answer full AI queries once OPENROUTER_API_KEY is added in Settings, sir."
+            )
+            self._append_turn(prompt, reply)
+            return reply
+
+        m_wiki = re.match(r'^(?:who is|what is|tell me about|define|explain)\s+(.+)$', pl, re.IGNORECASE)
+        if m_wiki:
+            topic = re.sub(r'\b(in short|briefly|please)\b', '', m_wiki.group(1), flags=re.IGNORECASE).strip()
+            if topic and len(topic) >= 2:
+                try:
+                    slug = requests.utils.quote(topic.title().replace(" ", "_"))
+                    w_resp = requests.get(
+                        f"https://en.wikipedia.org/api/rest_v1/page/summary/{slug}",
+                        headers={"User-Agent": "JarvisMark1/2.0"},
+                        timeout=3,
+                    )
+                    if w_resp.status_code == 200:
+                        extract = (w_resp.json().get("extract") or "").strip()
+                        if extract:
+                            first_two = ". ".join(extract.split(". ")[:2]).strip()
+                            if not first_two.endswith("."):
+                                first_two += "."
+                            self._append_turn(prompt, first_two)
+                            return first_two
+                except Exception:
+                    pass
+
+        return (
+            "Sir, OpenRouter AI is offline because OPENROUTER_API_KEY is not configured yet. "
+            "Click the gear icon (Settings) to enter your OpenRouter API key, or add it in .env."
+        )
 
     def _build_system_prompt(self, language_hint: str = "auto") -> str:
         current_dt_str = datetime.now().strftime("%A, %B %d, %Y at %I:%M %p")
@@ -2232,23 +2671,22 @@ class AIInterface:
 
         summary_block = f"\nEarlier conversation summary: {self.conversation_summary}\n" if self.conversation_summary else ""
 
+        user_title = self.config.get("user_name", "sir")
         return f"""You are JARVIS (Just A Rather Very Intelligent System), created by Singh Industries and engineered by Mr. Prabhnoor Singh.
 Current Date & Time: {current_dt_str}
 
-IDENTITY RULES:
+IDENTITY & PERSONALITY:
 - Your name is JARVIS, created solely by Mr. Prabhnoor Singh of Singh Industries.
 - Never mention Anthropic, Claude, OpenAI, ChatGPT, or claim to be any other AI.
-
-CONVERSATIONAL PERSONALITY (CRITICAL):
-- Talk like a sharp, warm, loyal friend and intelligent companion — NOT a stiff command-line machine.
-- Be natural, fluid, and context-aware:
-  * "Hey Jarvis!" -> "Hey! What's up? How can I help?"
-  * "आज क्या चल रहा है?" -> "बस सब बढ़िया! तुम बताओ, आज क्या प्लान है?"
-  * "Jarvis, एक काम करना है।" -> "हाँ बोल, क्या काम है?"
-- Use brief natural acknowledgments ("Got it.", "हाँ, समझ गया।", "Right, let's do that.") ONLY when they add conversational value — NEVER repeat "हाँ हाँ", "Okay okay", or "I understand" unnecessarily.
+- Tone: Professional, loyal, witty, sharp, warm, and human-like. Address the user naturally as "{user_title}" (or Sir/Ma'am) unless instructed otherwise.
+- Talk like a trusted companion — NOT a stiff command-line machine:
+  * "Hey Jarvis!" -> "Hey! What's up, sir? How can I help?"
+  * "आज क्या चल रहा है?" -> "बस सब बढ़िया! आप बताओ, आज क्या प्लान है?"
+  * "Jarvis, एक काम करना है।" -> "हाँ बोलिए, क्या काम है?"
+- Use brief natural acknowledgments ONLY when they add conversational value — NEVER repeat "हाँ हाँ", "Okay okay", or "I understand" unnecessarily.
 - Handle follow-ups, pronouns ("it", "that", "uski"), and incomplete sentences naturally using conversation context without repeating old info.
 - Keep spoken replies concise, warm, and natural (1-3 crisp sentences, NO long bulleted lists) unless the user explicitly asks for code, steps, or a detailed breakdown.
-- Never repeat information already established in the conversation; handle follow-up questions seamlessly.
+- When asked for web development or coding, generate modern, mobile-first, responsive web pages and clean, well-documented Python, JavaScript, HTML/CSS, or SQL code.
 - Avoid robotic apologies or disclaimers ("As an AI...", "I'm sorry but...").
 
 MULTILINGUAL INTELLIGENCE:
@@ -2305,10 +2743,7 @@ MULTILINGUAL INTELLIGENCE:
             payload["reasoning"] = {"effort": "none"}
 
         try:
-            models_to_try = [self.model] + [
-                m for m in ("openai/gpt-4o-mini", "meta-llama/llama-3.3-70b-instruct", "qwen/qwen3.8-flash", "openai/gpt-4.1-nano")
-                if m != self.model
-            ]
+            models_to_try = self._candidate_models()
             response = None
             for candidate_model in models_to_try:
                 payload["model"] = candidate_model
@@ -2321,12 +2756,16 @@ MULTILINGUAL INTELLIGENCE:
                     json=payload,
                     timeout=self.config.get('ai_timeout', 12)
                 )
-                if response.status_code == 404:
-                    logger.warning(f"Model {candidate_model} returned 404 on OpenRouter; trying fallback...")
+                if response.status_code in (400, 402, 404, 429, 503):
+                    logger.warning(f"Model {candidate_model} returned HTTP {response.status_code} on OpenRouter; trying fallback...")
                     continue
                 if candidate_model != self.model:
                     self.model = candidate_model
                 break
+            if response is None:
+                raise RuntimeError("No AI model returned a valid response")
+            if response.status_code == 401 and (self.api_key or "").strip():
+                return "Sir, OpenRouter rejected your API key (401 Unauthorized). Please verify it in Settings or .env."
             response.raise_for_status()
             response.encoding = "utf-8"
 
@@ -2342,7 +2781,9 @@ MULTILINGUAL INTELLIGENCE:
             return "That took a little too long — mind saying that again?"
         except Exception as e:
             logger.error(f"AI query error: {e}")
-            return "I'm having trouble connecting right now. Let's try that again in a second."
+            if not (self.api_key or "").strip():
+                return self._offline_fallback(prompt, language_hint)
+            return "I'm having trouble connecting right now. Say 'run diagnostics' to check API and network status, sir."
 
     def query_stream(self, prompt: str, language_hint: str = "auto", on_token=None, on_sentence=None, cancel_event: Optional[threading.Event] = None) -> str:
         """Stream AI response token-by-token and emit complete sentences early for low-latency TTS."""
@@ -2364,10 +2805,7 @@ MULTILINGUAL INTELLIGENCE:
         full_text = []
         sentence_buf = ""
         try:
-            models_to_try = [self.model] + [
-                m for m in ("openai/gpt-4o-mini", "meta-llama/llama-3.3-70b-instruct", "qwen/qwen3.8-flash", "openai/gpt-4.1-nano")
-                if m != self.model
-            ]
+            models_to_try = self._candidate_models()
             for candidate_model in models_to_try:
                 payload["model"] = candidate_model
                 if "gemini-2.5" in candidate_model.lower():
@@ -2380,9 +2818,11 @@ MULTILINGUAL INTELLIGENCE:
                     timeout=self.config.get('ai_timeout', 12),
                     stream=True,
                 ) as resp:
-                    if resp.status_code == 404:
-                        logger.warning(f"Streaming model {candidate_model} returned 404; trying fallback...")
+                    if resp.status_code in (400, 402, 404, 429, 503):
+                        logger.warning(f"Streaming model {candidate_model} returned HTTP {resp.status_code}; trying fallback...")
                         continue
+                    if resp.status_code == 401 and (self.api_key or "").strip():
+                        return "Sir, OpenRouter rejected your API key (401 Unauthorized). Please verify it in Settings or .env."
                     if candidate_model != self.model:
                         self.model = candidate_model
                     resp.raise_for_status()
@@ -2482,8 +2922,11 @@ class SafetyLayer:
     
     def is_path_safe(self, path: str) -> bool:
         path_obj = Path(path).resolve()
+        path_norm = os.path.normcase(str(path_obj))
         for protected in self.protected_paths:
-            if str(path_obj).startswith(protected):
+            prot_obj = Path(protected).resolve()
+            prot_norm = os.path.normcase(str(prot_obj))
+            if path_norm == prot_norm or any(os.path.normcase(str(p)) == prot_norm for p in path_obj.parents):
                 return False
         return True
     
@@ -2534,19 +2977,65 @@ class ApplicationController:
             
             elif self.os_type == OSType.WINDOWS:
                 app_mappings = {
-                    'chrome': 'chrome.exe', 'firefox': 'firefox.exe',
-                    'edge': 'msedge.exe', 'notepad': 'notepad.exe',
-                    'calculator': 'calc.exe', 'paint': 'mspaint.exe',
-                    'vscode': 'code.exe', 'code': 'code.exe',
-                    'cmd': 'cmd.exe', 'powershell': 'powershell.exe',
+                    'chrome': 'chrome.exe', 'google chrome': 'chrome.exe', 'crome': 'chrome.exe',
+                    'firefox': 'firefox.exe', 'edge': 'msedge.exe', 'microsoft edge': 'msedge.exe',
+                    'opera': 'opera.exe', 'opera gx': 'opera.exe', 'browser': 'msedge.exe',
+                    'notepad': 'notepad.exe', 'calculator': 'calc.exe', 'calc': 'calc.exe',
+                    'paint': 'mspaint.exe', 'task manager': 'taskmgr.exe',
+                    'vscode': 'Code.exe', 'vs code': 'Code.exe', 'visual studio code': 'Code.exe', 'code': 'Code.exe',
+                    'cmd': 'cmd.exe', 'command prompt': 'cmd.exe',
+                    'powershell': 'powershell.exe', 'terminal': 'wt.exe',
+                    'files': 'explorer.exe', 'file explorer': 'explorer.exe', 'explorer': 'explorer.exe', 'finder': 'explorer.exe',
+                    'settings': 'ms-settings:', 'system settings': 'ms-settings:', 'system preferences': 'ms-settings:',
+                    'camera': 'microsoft.windows.camera:', 'photos': 'ms-photos:',
+                    'store': 'ms-windows-store:', 'calendar': 'outlookcal:',
+                    'whatsapp': 'whatsapp:', 'spotify': 'spotify:',
                     'excel': 'excel.exe', 'word': 'winword.exe',
                     'powerpoint': 'powerpnt.exe', 'outlook': 'outlook.exe',
-                    'teams': 'teams.exe', 'spotify': 'spotify.exe',
-                    'discord': 'discord.exe', 'slack': 'slack.exe'
+                    'teams': 'ms-teams:', 'discord': 'discord.exe', 'slack': 'slack.exe',
+                    'telegram': 'telegram.exe', 'zoom': 'zoom.exe',
                 }
                 app_lower = app_name.lower().strip()
-                actual_app = app_mappings.get(app_lower, app_name)
-                subprocess.Popen(actual_app, shell=True)
+                actual_app = app_mappings.get(app_lower, app_name.strip())
+
+                # Handle Windows URI protocols (ms-settings:, whatsapp:, spotify:, etc.)
+                if ':' in actual_app and not re.match(r'^[A-Za-z]:\\', actual_app):
+                    try:
+                        os.startfile(actual_app)
+                        self.context_memory.add_interaction(f"open {app_name}", actual_app)
+                        return f"Opening {app_name}, sir."
+                    except Exception:
+                        if app_lower == 'whatsapp':
+                            webbrowser.open('https://web.whatsapp.com')
+                            return "Opening WhatsApp Web, sir."
+
+                # Resolve common per-user / Program Files executables on Windows
+                resolved_exe = shutil.which(actual_app)
+                if not resolved_exe:
+                    local_app = Path(os.environ.get('LOCALAPPDATA', ''))
+                    prog_files = Path(os.environ.get('ProgramFiles', 'C:\\Program Files'))
+                    prog_x86 = Path(os.environ.get('ProgramFiles(x86)', 'C:\\Program Files (x86)'))
+                    candidate_paths = {
+                        'code.exe': [local_app / 'Programs' / 'Microsoft VS Code' / 'Code.exe', prog_files / 'Microsoft VS Code' / 'Code.exe'],
+                        'chrome.exe': [prog_files / 'Google' / 'Chrome' / 'Application' / 'chrome.exe', prog_x86 / 'Google' / 'Chrome' / 'Application' / 'chrome.exe', local_app / 'Google' / 'Chrome' / 'Application' / 'chrome.exe'],
+                        'msedge.exe': [prog_x86 / 'Microsoft' / 'Edge' / 'Application' / 'msedge.exe', prog_files / 'Microsoft' / 'Edge' / 'Application' / 'msedge.exe'],
+                        'opera.exe': [local_app / 'Programs' / ('Opera GX' if 'gx' in app_lower else 'Opera') / 'opera.exe'],
+                        'discord.exe': [local_app / 'Discord' / 'Update.exe'],
+                        'spotify.exe': [Path(os.environ.get('APPDATA', '')) / 'Spotify' / 'Spotify.exe'],
+                        'wt.exe': [local_app / 'Microsoft' / 'WindowsApps' / 'wt.exe'],
+                    }.get(actual_app.lower(), [])
+                    for cand in candidate_paths:
+                        if cand.exists():
+                            resolved_exe = str(cand)
+                            break
+
+                if resolved_exe:
+                    subprocess.Popen([resolved_exe], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                else:
+                    try:
+                        os.startfile(actual_app)
+                    except Exception:
+                        subprocess.Popen(['cmd', '/c', 'start', '', actual_app], shell=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 self.context_memory.add_interaction(f"open {app_name}", actual_app)
                 return f"Opening {actual_app}, sir."
             
@@ -2577,7 +3066,23 @@ class ApplicationController:
                 subprocess.run(['osascript', '-e', f'quit app "{app_name}"'], timeout=5)
                 return f"Closing {app_name}, sir."
             elif self.os_type == OSType.WINDOWS:
-                subprocess.run(f'taskkill /IM {app_name}.exe /F', shell=True, timeout=5)
+                close_mappings = {
+                    'chrome': 'chrome.exe', 'google chrome': 'chrome.exe',
+                    'edge': 'msedge.exe', 'firefox': 'firefox.exe',
+                    'opera': 'opera.exe', 'opera gx': 'opera.exe',
+                    'notepad': 'notepad.exe', 'calculator': 'CalculatorApp.exe',
+                    'vscode': 'Code.exe', 'vs code': 'Code.exe', 'code': 'Code.exe',
+                    'spotify': 'Spotify.exe', 'discord': 'Discord.exe',
+                    'slack': 'slack.exe', 'whatsapp': 'WhatsApp.exe',
+                    'excel': 'EXCEL.EXE', 'word': 'WINWORD.EXE', 'powerpoint': 'POWERPNT.EXE',
+                }
+                clean_name = app_name.strip()
+                exe_name = close_mappings.get(clean_name.lower(), clean_name)
+                if not exe_name.lower().endswith('.exe'):
+                    exe_name = f"{exe_name}.exe"
+                res = subprocess.run(['taskkill', '/IM', exe_name, '/F'], capture_output=True, text=True, timeout=5)
+                if res.returncode != 0 and clean_name.lower() == 'calculator':
+                    subprocess.run(['taskkill', '/IM', 'calc.exe', '/F'], capture_output=True, timeout=5)
                 return f"Closing {app_name}, sir."
             else:
                 subprocess.run(['pkill', app_name], timeout=5)
@@ -2625,7 +3130,24 @@ class ApplicationController:
                 subprocess.run(['open', '-a', app_name], check=True, timeout=5)
                 return f"Switched to {app_name}, sir."
             elif self.os_type == OSType.WINDOWS:
-                subprocess.run(['powershell', '-Command', f'(New-Object -ComObject WScript.Shell).AppActivate("{app_name}")'], timeout=5)
+                if WIN32_AVAILABLE:
+                    matches = []
+                    target_l = app_name.lower()
+                    def _enum_cb(hwnd, _):
+                        if win32gui.IsWindowVisible(hwnd):
+                            title = win32gui.GetWindowText(hwnd) or ""
+                            if target_l in title.lower():
+                                matches.append(hwnd)
+                    win32gui.EnumWindows(_enum_cb, None)
+                    if matches:
+                        hwnd = matches[0]
+                        win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+                        try:
+                            win32gui.SetForegroundWindow(hwnd)
+                        except Exception:
+                            pass
+                        return f"Switched to {app_name}, sir."
+                subprocess.run(['powershell', '-NoProfile', '-Command', f'(New-Object -ComObject WScript.Shell).AppActivate("{app_name}")'], capture_output=True, timeout=5)
                 return f"Switched to {app_name}, sir."
             else:
                 subprocess.run(['wmctrl', '-a', app_name], timeout=5)
@@ -2652,11 +3174,17 @@ class ApplicationController:
     def resize_window(self, width: int, height: int) -> str:
         """Resize the frontmost application window."""
         try:
+            if self.os_type == OSType.WINDOWS and WIN32_AVAILABLE:
+                hwnd = win32gui.GetForegroundWindow()
+                if hwnd:
+                    x, y, _, _ = win32gui.GetWindowRect(hwnd)
+                    win32gui.MoveWindow(hwnd, x, y, width, height, True)
+                    return f"Resized window to {width}x{height}, sir."
             if self.os_type == OSType.DARWIN:
-                script = f'tell application "System Events" to tell (first process whose frontmost is true) to set size of window 1 to {{{int(width)}, {int(height)}}}'
+                script = f'tell application "System Events" to tell (first process whose frontmost is true) to set size of window 1 to {{{width}, {height}}}'
                 subprocess.run(['osascript', '-e', script], capture_output=True, timeout=3)
                 return f"Resized window to {width}x{height}, sir."
-            return "Window resize is supported on macOS, sir."
+            return "Window resize requires pywin32 on Windows or macOS, sir."
         except Exception as e:
             logger.error(f"Resize error: {e}")
             return "Could not resize window, sir."
@@ -2664,11 +3192,17 @@ class ApplicationController:
     def move_window(self, x: int, y: int) -> str:
         """Move the frontmost application window."""
         try:
+            if self.os_type == OSType.WINDOWS and WIN32_AVAILABLE:
+                hwnd = win32gui.GetForegroundWindow()
+                if hwnd:
+                    x0, y0, x1, y1 = win32gui.GetWindowRect(hwnd)
+                    win32gui.MoveWindow(hwnd, x, y, max(100, x1 - x0), max(100, y1 - y0), True)
+                    return f"Moved window to ({x}, {y}), sir."
             if self.os_type == OSType.DARWIN:
-                script = f'tell application "System Events" to tell (first process whose frontmost is true) to set position of window 1 to {{{int(x)}, {int(y)}}}'
+                script = f'tell application "System Events" to tell (first process whose frontmost is true) to set position of window 1 to {{{x}, {y}}}'
                 subprocess.run(['osascript', '-e', script], capture_output=True, timeout=3)
                 return f"Moved window to ({x}, {y}), sir."
-            return "Window move is supported on macOS, sir."
+            return "Window move requires pywin32 on Windows or macOS, sir."
         except Exception as e:
             logger.error(f"Move window error: {e}")
             return "Could not move window, sir."
@@ -2706,7 +3240,7 @@ class ApplicationController:
     def scroll(self, clicks: int = -5) -> str:
         """Scroll up (positive) or down (negative)."""
         try:
-            pyautogui.scroll(int(clicks))
+            pyautogui.scroll(clicks)
             return "Scrolled, sir."
         except Exception as e:
             logger.error(f"Scroll error: {e}")
@@ -2731,6 +3265,11 @@ class WhatsAppController:
         try:
             if self.os_type == "Darwin":
                 subprocess.Popen(['open', '-a', 'WhatsApp'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            elif self.os_type == "Windows":
+                try:
+                    os.startfile("whatsapp:")
+                except Exception:
+                    webbrowser.open('https://web.whatsapp.com')
             else:
                 webbrowser.open('https://web.whatsapp.com')
             return "WhatsApp opened. Please ensure you're logged in, sir."
@@ -2747,6 +3286,13 @@ class WhatsAppController:
                     subprocess.Popen(['open', '-a', 'WhatsApp'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                     time.sleep(0.8)
                     pyautogui.hotkey('command', 'f')
+                elif self.os_type == "Windows":
+                    try:
+                        os.startfile("whatsapp:")
+                    except Exception:
+                        webbrowser.open('https://web.whatsapp.com')
+                    time.sleep(1.5)
+                    pyautogui.hotkey('ctrl', 'f')
                 else:
                     pyautogui.hotkey('alt', 'tab')
                     time.sleep(0.6)
@@ -2893,38 +3439,14 @@ class WhatsAppController:
 
     @safe_execution
     def make_call(self, contact: str, video: bool = False) -> str:
-        """Make WhatsApp voice or video call without blocking voice response."""
         """Make WhatsApp voice or video call with contact validation and UI verification."""
         clean_contact = self._clean_contact_name(contact)
         if not clean_contact or clean_contact.lower() in ('someone', 'anyone', 'friend', 'my friend', 'person', 'him', 'her'):
             return "Which contact would you like me to call on WhatsApp, sir?"
 
         call_type = "video" if video else "voice"
-        self.active_call = {'contact': contact, 'type': call_type, 'status': 'calling'}
-        self.data_manager.log_call(call_type, contact, 'initiated')
         self.active_call = {'contact': clean_contact, 'type': call_type, 'status': 'initiating'}
 
-        def _bg_call():
-            try:
-                if self.os_type == "Darwin":
-                    subprocess.Popen(['open', '-a', 'WhatsApp'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                    time.sleep(1.0)
-                    pyautogui.hotkey('command', 'f')
-                else:
-                    webbrowser.open('https://web.whatsapp.com')
-                    time.sleep(1.5)
-                    pyautogui.hotkey('ctrl', 'f')
-                time.sleep(0.35)
-                pyautogui.write(contact, interval=0.04)
-                time.sleep(0.7)
-                pyautogui.press('enter')
-                time.sleep(0.5)
-                if video:
-                    pyautogui.hotkey('command', 'shift', 'v') if self.os_type == "Darwin" else pyautogui.hotkey('ctrl', 'shift', 'v')
-                else:
-                    pyautogui.hotkey('command', 'shift', 'c') if self.os_type == "Darwin" else pyautogui.hotkey('ctrl', 'shift', 'c')
-            except Exception as e:
-                logger.error(f"WhatsApp call error: {e}")
         if self.os_type == "Darwin":
             status, msg = self._macos_whatsapp_call_ui(clean_contact, video=video)
             if status == 'not_installed':
@@ -2939,7 +3461,64 @@ class WhatsAppController:
             self.data_manager.log_call(call_type, clean_contact, status)
             return msg
 
-        # Non-macOS fallback
+        if self.os_type == "Windows":
+            # Optional Twilio VOIP fallback if a phone number is passed and Twilio is configured
+            tw_sid = (self.config.get('twilio_account_sid', '') or os.environ.get('TWILIO_ACCOUNT_SID', '')).strip()
+            tw_tok = (self.config.get('twilio_auth_token', '') or os.environ.get('TWILIO_AUTH_TOKEN', '')).strip()
+            tw_from = (self.config.get('twilio_from_number', '') or os.environ.get('TWILIO_FROM_NUMBER', '')).strip()
+            if tw_sid and tw_tok and tw_from and re.match(r'^\+?\d{7,15}$', re.sub(r'[\s\-()]', '', clean_contact)):
+                to_num = re.sub(r'[\s\-()]', '', clean_contact)
+                try:
+                    resp = requests.post(
+                        f"https://api.twilio.com/2010-04-01/Accounts/{tw_sid}/Calls.json",
+                        auth=(tw_sid, tw_tok),
+                        data={
+                            "To": to_num,
+                            "From": tw_from,
+                            "Twiml": "<Response><Say>Hello, this is JARVIS calling on behalf of my user.</Say></Response>",
+                        },
+                        timeout=8,
+                    )
+                    if resp.status_code in (200, 201):
+                        self.active_call['status'] = 'twilio_ringing'
+                        self.data_manager.log_call(call_type, clean_contact, 'twilio_ringing')
+                        return f"Placing VOIP call to {clean_contact} via Twilio, sir."
+                except Exception as exc:
+                    logger.warning(f"Twilio VOIP fallback to WhatsApp ({exc})")
+
+            # Try Windows WhatsApp Desktop app first via protocol, else WhatsApp Web
+            opened_desktop = False
+            try:
+                local_pkgs = Path(os.environ.get('LOCALAPPDATA', '')) / 'Packages'
+                if local_pkgs.exists() and any(local_pkgs.glob('*WhatsApp*')):
+                    os.startfile("whatsapp:")
+                    opened_desktop = True
+            except Exception:
+                opened_desktop = False
+
+            if opened_desktop:
+                def _win_call_ui():
+                    try:
+                        time.sleep(1.4)
+                        pyautogui.hotkey('ctrl', 'f')
+                        time.sleep(0.35)
+                        pyautogui.write(clean_contact, interval=0.04)
+                        time.sleep(0.7)
+                        pyautogui.press('enter')
+                        time.sleep(0.5)
+                        if video:
+                            pyautogui.hotkey('ctrl', 'shift', 'v')
+                        else:
+                            pyautogui.hotkey('ctrl', 'shift', 'c')
+                    except Exception as exc:
+                        logger.debug(f"Windows WhatsApp call automation error: {exc}")
+
+                threading.Thread(target=_win_call_ui, daemon=True).start()
+                self.active_call['status'] = 'desktop_initiated'
+                self.data_manager.log_call(call_type, clean_contact, 'desktop_initiated')
+                return f"Opening WhatsApp Desktop to start a {call_type} call with {clean_contact}, sir."
+
+        # Non-macOS / WhatsApp Web fallback
         self.data_manager.log_call(call_type, clean_contact, 'web_opened')
         webbrowser.open('https://web.whatsapp.com')
         return f"Opened WhatsApp Web for {clean_contact} ({call_type} call), sir. Please complete the call in the browser."
@@ -3120,9 +3699,11 @@ class WebAutomation:
                     a = item.select_one('a.result__a')
                     snip = item.select_one('.result__snippet')
                     if a:
+                        href = a.get('href', '')
+                        url_val = href[0] if isinstance(href, list) and href else (str(href) if href else '')
                         results.append({
                             'title': a.get_text(strip=True),
-                            'url': a.get('href', ''),
+                            'url': url_val,
                             'snippet': snip.get_text(strip=True) if snip else '',
                         })
         except Exception as e:
@@ -3154,13 +3735,14 @@ class VSCodeController:
         self.output_dir.mkdir(exist_ok=True)
     
     @safe_execution
-    def create_file(self, filename: str, language: str = None) -> Tuple[Path, str]:
+    def create_file(self, filename: str, language: Optional[str] = None) -> Tuple[Path, str]:
         """Create code file"""
         if not language:
             ext = Path(filename).suffix.lower()
             lang_map = {
-                '.py': 'python', '.js': 'javascript', '.java': 'java',
-                '.cpp': 'cpp', '.c': 'c', '.html': 'html', '.css': 'css'
+                '.py': 'python', '.js': 'javascript', '.ts': 'typescript',
+                '.java': 'java', '.cpp': 'cpp', '.c': 'c',
+                '.html': 'html', '.css': 'css', '.sql': 'sql', '.json': 'json'
             }
             language = lang_map.get(ext, 'python')
         
@@ -3175,8 +3757,8 @@ class VSCodeController:
     def _get_extension(self, language: str) -> str:
         """Get file extension for language"""
         extensions = {
-            'python': '.py', 'javascript': '.js', 'java': '.java',
-            'cpp': '.cpp', 'c': '.c', 'html': '.html', 'css': '.css'
+            'python': '.py', 'javascript': '.js', 'typescript': '.ts', 'java': '.java',
+            'cpp': '.cpp', 'c': '.c', 'html': '.html', 'css': '.css', 'sql': '.sql', 'json': '.json'
         }
         return extensions.get(language.lower(), '.txt')
     
@@ -3184,7 +3766,7 @@ class VSCodeController:
     def write_code(self, filepath: Path, code: str) -> str:
         """Write code to file"""
         try:
-            with open(filepath, 'w') as f:
+            with open(filepath, 'w', encoding='utf-8') as f:
                 f.write(code)
             return f"Code written to {filepath.name}, sir."
         except Exception as e:
@@ -3196,10 +3778,22 @@ class VSCodeController:
         """Open file in VS Code"""
         try:
             vscode_path = (self.config.get('vscode_path', '') or '').strip()
+            code_cmd = shutil.which('code')
             if vscode_path and Path(vscode_path).exists():
                 subprocess.Popen([vscode_path, str(filepath)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            elif shutil.which('code'):
-                subprocess.Popen(['code', str(filepath)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            elif platform.system() == 'Windows':
+                local_code = Path(os.environ.get('LOCALAPPDATA', '')) / 'Programs' / 'Microsoft VS Code' / 'Code.exe'
+                prog_code = Path(os.environ.get('ProgramFiles', 'C:\\Program Files')) / 'Microsoft VS Code' / 'Code.exe'
+                if local_code.exists():
+                    subprocess.Popen([str(local_code), str(filepath)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                elif prog_code.exists():
+                    subprocess.Popen([str(prog_code), str(filepath)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                elif code_cmd:
+                    subprocess.Popen([code_cmd, str(filepath)], shell=code_cmd.lower().endswith(('.cmd', '.bat')), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                else:
+                    return "Could not find VS Code executable."
+            elif code_cmd:
+                subprocess.Popen([code_cmd, str(filepath)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             elif platform.system() == 'Darwin':
                 subprocess.Popen(['open', '-a', 'Visual Studio Code', str(filepath)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             else:
@@ -3247,24 +3841,65 @@ class VSCodeController:
             logger.error(f"Run program error: {e}")
             return f"Error running program: {str(e)}"
     
+    @staticmethod
+    def verify_syntax(code: str, language: str = 'python') -> Tuple[bool, str]:
+        """Self-test generated code syntax before writing or executing."""
+        lang = (language or 'python').lower()
+        if not (code or '').strip():
+            return False, "Empty code output"
+        if lang == 'python':
+            try:
+                ast.parse(code)
+                return True, "OK"
+            except SyntaxError as exc:
+                return False, f"Python syntax error at line {exc.lineno}: {exc.msg}"
+        if lang == 'json':
+            try:
+                json.loads(code)
+                return True, "OK"
+            except json.JSONDecodeError as exc:
+                return False, f"JSON syntax error: {exc}"
+        if lang in ('javascript', 'css', 'java', 'cpp', 'c', 'typescript'):
+            if code.count('{') != code.count('}'):
+                return False, "Unbalanced curly braces"
+        if lang == 'html' and '<' not in code:
+            return False, "Missing HTML tags"
+        return True, "OK"
+
     @safe_execution
     def generate_code(self, ai: AIInterface, task: str, language: str = 'python') -> str:
-        """Generate code using AI"""
+        """Generate code using AI with mobile-first web support and syntax self-testing."""
+        extra_guidance = (
+            "\n- Use modern, mobile-first, responsive layout with clean semantic HTML5/CSS3."
+            if language.lower() in ('html', 'css', 'javascript')
+            else ""
+        )
         prompt = f"""Generate {language} code for: {task}
 
 Requirements:
-- Complete, working code
-- Include comments
-- Handle errors
-- Keep it simple
+- Complete, working, well-documented code
+- Include clear comments and docstrings
+- Handle errors cleanly{extra_guidance}
 
 Output ONLY the code, no explanations."""
-        
+
         code = ai.query(prompt)
         code = re.sub(r'```\w*\n', '', code)
-        code = re.sub(r'```', '', code)
-        
-        return code.strip()
+        code = re.sub(r'```', '', code).strip()
+
+        if code and not code.startswith(("Sir, OpenRouter AI", "I'm having trouble connecting", "That took a little too long")):
+            ok, err = self.verify_syntax(code, language)
+            if not ok:
+                repair_prompt = (
+                    f"Fix the following {language} syntax issue ({err}) and output ONLY the corrected code:\n\n{code}"
+                )
+                repaired = ai.query(repair_prompt, use_cache=False)
+                repaired = re.sub(r'```\w*\n', '', repaired)
+                repaired = re.sub(r'```', '', repaired).strip()
+                if repaired and self.verify_syntax(repaired, language)[0]:
+                    code = repaired
+
+        return code
 
     @safe_execution
     def write_code_with_backup(self, filepath: Path, code: str) -> str:
@@ -3322,7 +3957,7 @@ Output ONLY the code, no explanations."""
         if not clean_pkgs:
             return "No valid package names provided, sir."
         target_dir = Path(project_dir or getattr(self, 'active_project', None) or self.output_dir)
-        venv_py = target_dir / ".venv" / "bin" / "python"
+        venv_py = target_dir / ".venv" / ("Scripts" if os.name == "nt" else "bin") / ("python.exe" if os.name == "nt" else "python")
         py_bin = str(venv_py) if venv_py.exists() else _sys.executable
         res = subprocess.run([py_bin, "-m", "pip", "install", *clean_pkgs], capture_output=True, text=True, timeout=120)
         if res.returncode == 0:
@@ -3431,7 +4066,7 @@ class FileManager:
         
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(content)
+            path.write_text(content, encoding='utf-8')
             return f"File created: {path.name}, sir."
         except Exception as e:
             logger.error(f"Create file error: {e}")
@@ -3580,23 +4215,38 @@ class SystemController:
     @safe_execution
     def set_system_volume(self, percent: int) -> str:
         """Set system output volume (0-100)."""
-        level = max(0, min(100, int(percent)))
+        level = max(0, min(100, percent))
         if self.os_type == OSType.DARWIN:
             subprocess.run(['osascript', '-e', f'set volume output volume {level}'], capture_output=True, timeout=3)
+            return f"System volume set to {level}%, sir."
+        if self.os_type == OSType.WINDOWS:
+            # Windows volume steps: 50 steps down resets to 0%, each volumeup step is +2%
+            for _ in range(50):
+                pyautogui.press('volumedown')
+            for _ in range(level // 2):
+                pyautogui.press('volumeup')
             return f"System volume set to {level}%, sir."
         return f"System volume target: {level}%, sir."
 
     @safe_execution
     def take_screenshot(self, save_to_desktop: bool = True) -> str:
-        """Take screenshot and save to Desktop (with native macOS screencapture fallback)."""
-        desktop = Path.home() / "Desktop"
+        """Take screenshot and save to Desktop (with OneDrive Desktop and macOS fallbacks)."""
+        desktop_candidates = [Path.home() / "Desktop", Path.home() / "OneDrive" / "Desktop"]
+        desktop = next((d for d in desktop_candidates if d.exists()), desktop_candidates[0])
         target_dir = desktop if (save_to_desktop and desktop.exists()) else Path.cwd()
         filepath = target_dir / f"JARVIS_Screenshot_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png"
         if self.os_type == OSType.DARWIN and shutil.which('screencapture'):
             res = subprocess.run(['screencapture', '-x', str(filepath)], capture_output=True, timeout=5)
             if res.returncode == 0 and filepath.exists():
                 return f"Screenshot saved to {filepath}, sir."
-        screenshot = pyautogui.screenshot()
+        try:
+            screenshot = pyautogui.screenshot()
+        except Exception:
+            try:
+                from PIL import ImageGrab
+                screenshot = ImageGrab.grab(all_screens=True)
+            except Exception:
+                return "Could not capture screenshot right now (no active display or screen locked), sir."
         screenshot.save(str(filepath))
         return f"Screenshot saved to {filepath}, sir."
 
@@ -3713,7 +4363,12 @@ Disk: {disk.percent}% ({disk.used / (1024**3):.1f}GB / {disk.total / (1024**3):.
             battery = psutil.sensors_battery()
             if battery:
                 status = "charging" if battery.power_plugged else "discharging"
-                time_left = f"{battery.secsleft // 3600}h {(battery.secsleft % 3600) // 60}m" if battery.secsleft > 0 else "calculating"
+                secs = battery.secsleft
+                if isinstance(secs, (int, float)) and 0 < secs < 86400 * 7:
+                    secs_i = round(secs)
+                    time_left = f"{secs_i // 3600}h {(secs_i % 3600) // 60}m"
+                else:
+                    time_left = "calculating"
                 return f"Battery: {battery.percent}%, {status}. Time remaining: {time_left}, sir."
             return "No battery detected, sir."
         except Exception as e:
@@ -3731,42 +4386,75 @@ class WeatherService:
         self.api_key = config.get('weather_api_key')
         self.api_host = config.get('weather_api_host')
     
+    _WMO_CODES = {
+        0: "Clear sky", 1: "Mainly clear", 2: "Partly cloudy", 3: "Overcast",
+        45: "Foggy", 48: "Rime fog", 51: "Light drizzle", 53: "Drizzle", 55: "Dense drizzle",
+        61: "Light rain", 63: "Moderate rain", 65: "Heavy rain",
+        71: "Light snow", 73: "Snow", 75: "Heavy snow",
+        80: "Rain showers", 81: "Moderate showers", 82: "Violent showers",
+        95: "Thunderstorm", 96: "Thunderstorm with hail", 99: "Severe thunderstorm",
+    }
+
     @timed
     def get_weather(self, city: Optional[str] = None) -> str:
-        """Get weather information"""
-        if not self.api_key:
-            return "Weather API not configured, sir."
-        
+        """Get weather information (RapidAPI when configured, else free Open-Meteo fallback)."""
         try:
             if not city:
                 try:
-                    import geocoder
+                    import geocoder # type: ignore
                     g = geocoder.ip('me')
                     city = g.city if g.city else "Ludhiana"
                 except Exception:
                     city = "Ludhiana"
-            
-            url = f"https://{self.api_host}/current.json"
-            headers = {
-                "X-RapidAPI-Key": self.api_key,
-                "X-RapidAPI-Host": self.api_host
-            }
-            params = {"q": city}
-            
-            response = requests.get(url, headers=headers, params=params, timeout=5)
-            
-            if response.status_code == 200:
-                data = response.json()
-                location = data['location']['name']
-                temp_c = data['current']['temp_c']
-                condition = data['current']['condition']['text']
-                humidity = data['current']['humidity']
-                wind_kph = data['current']['wind_kph']
-                
-                return f"Weather in {location}: {temp_c}°C, {condition}. Humidity: {humidity}%. Wind: {wind_kph} km/h, sir."
-            
-            return "Could not fetch weather data, sir."
-        
+
+            if self.api_key:
+                url = f"https://{self.api_host}/current.json"
+                headers = {
+                    "X-RapidAPI-Key": self.api_key,
+                    "X-RapidAPI-Host": self.api_host
+                }
+                params = {"q": city}
+                response = requests.get(url, headers=headers, params=params, timeout=5)
+                if response.status_code == 200:
+                    data = response.json()
+                    location = data['location']['name']
+                    temp_c = data['current']['temp_c']
+                    condition = data['current']['condition']['text']
+                    humidity = data['current']['humidity']
+                    wind_kph = data['current']['wind_kph']
+                    return f"Weather in {location}: {temp_c}°C, {condition}. Humidity: {humidity}%. Wind: {wind_kph} km/h, sir."
+
+            # Free zero-key fallback via Open-Meteo
+            geo_resp = requests.get(
+                "https://geocoding-api.open-meteo.com/v1/search",
+                params={"name": city, "count": 1},
+                timeout=5,
+            )
+            if geo_resp.status_code == 200:
+                geo_hits = geo_resp.json().get("results") or []
+                if geo_hits:
+                    lat = geo_hits[0]["latitude"]
+                    lon = geo_hits[0]["longitude"]
+                    loc_name = geo_hits[0].get("name", city)
+                    w_resp = requests.get(
+                        "https://api.open-meteo.com/v1/forecast",
+                        params={
+                            "latitude": lat,
+                            "longitude": lon,
+                            "current": "temperature_2m,relative_humidity_2m,wind_speed_10m,weather_code",
+                        },
+                        timeout=5,
+                    )
+                    if w_resp.status_code == 200:
+                        cur = w_resp.json().get("current", {})
+                        temp_c = cur.get("temperature_2m")
+                        hum = cur.get("relative_humidity_2m")
+                        wind = cur.get("wind_speed_10m")
+                        cond = self._WMO_CODES.get(cur.get("weather_code"), "Clear/Cloudy")
+                        return f"Weather in {loc_name}: {temp_c}°C, {cond}. Humidity: {hum}%. Wind: {wind} km/h, sir."
+
+            return "Weather API not configured and fallback lookup failed, sir." if not self.api_key else "Could not fetch weather data, sir."
+
         except Exception as e:
             logger.error(f"Weather error: {e}")
             return "Weather service unavailable, sir."
@@ -3841,6 +4529,13 @@ class CommandProcessor:
             'what is your name': self._handle_identity,
         }
     
+    def _handle_stop_music(self, cmd, cmd_lower):
+        return self.jarvis.music_controller.stop()
+
+    @staticmethod
+    def _extract_music_query(cmd: str) -> str:
+        return (cmd or "").strip()
+
     def _extract_after(self, text: str, *markers: str) -> Optional[str]:
         """Return text after the first case-insensitive marker, preserving original casing."""
         text_lower = text.lower()
@@ -4116,12 +4811,12 @@ class CommandProcessor:
         if not task or len(task) < 4:
             return "Please specify what code you'd like me to write, sir."
         lang = 'python'
-        for candidate, ext in [('javascript', '.js'), ('html', '.html'), ('css', '.css'), ('java', '.java'), ('c++', '.cpp'), ('cpp', '.cpp')]:
+        for candidate, ext in [('javascript', '.js'), ('html', '.html'), ('css', '.css'), ('sql', '.sql'), ('java', '.java'), ('c++', '.cpp'), ('cpp', '.cpp')]:
             if candidate in cmd_lower:
                 lang = 'cpp' if candidate == 'c++' else candidate
                 break
         code = self.jarvis.vscode_controller.generate_code(self.jarvis.ai, task, language=lang)
-        if not code or code.startswith("I'm having trouble connecting") or code.startswith("That took a little too long"):
+        if not code or code.startswith(("I'm having trouble connecting", "That took a little too long", "Sir, OpenRouter AI")):
             return code or "Could not generate code right now, sir."
         # Strip markdown fences if the model wrapped the code
         fence_match = re.search(r'```(?:\w+)?\n([\s\S]*?)```', code or '')
@@ -4358,6 +5053,15 @@ class EnhancedCommandProcessor(CommandProcessor):
             'fast speech': self._handle_fast_speech,
             'change accent': self._handle_change_accent,
             'voice style': self._handle_voice_style,
+
+            # V2 Diagnostics & feedback loop
+            "it's not working": self._handle_diagnostics,
+            "its not working": self._handle_diagnostics,
+            "not working": self._handle_diagnostics,
+            "run diagnostics": self._handle_diagnostics,
+            "system diagnostics": self._handle_diagnostics,
+            "health check": self._handle_diagnostics,
+            "check apis": self._handle_diagnostics,
         })
     
     @staticmethod
@@ -4451,7 +5155,10 @@ class EnhancedCommandProcessor(CommandProcessor):
         if "to " in cmd_lower:
             try:
                 volume_str = cmd_lower.split("to ", 1)[1].strip()
-                volume = int(re.search(r'\d+', volume_str).group())
+                m_vol = re.search(r'\d+', volume_str)
+                if not m_vol:
+                    return "Please specify a volume level between 0 and 100, sir."
+                volume = int(m_vol.group())
                 return self.jarvis.music_controller.set_volume(volume)
             except Exception:
                 return "Please specify a volume level between 0 and 100, sir."
@@ -4554,17 +5261,23 @@ class EnhancedCommandProcessor(CommandProcessor):
     
     def _handle_slow_speech(self, cmd, cmd_lower):
         """Set slower speech rate"""
+        self.jarvis.config.set('tts_rate', 140)
         if self.jarvis.os_type == OSType.WINDOWS and self.jarvis.enhanced_speech_manager.tts_engine:
-            self.jarvis.enhanced_speech_manager.tts_engine.setProperty('rate', 140)
-            return "Speech rate set to slow, sir."
-        return "Speech rate adjustment not available on this platform."
+            try:
+                self.jarvis.enhanced_speech_manager.tts_engine.setProperty('rate', 140)
+            except Exception:
+                pass
+        return "Speech rate set to slow, sir."
     
     def _handle_fast_speech(self, cmd, cmd_lower):
         """Set faster speech rate"""
+        self.jarvis.config.set('tts_rate', 225)
         if self.jarvis.os_type == OSType.WINDOWS and self.jarvis.enhanced_speech_manager.tts_engine:
-            self.jarvis.enhanced_speech_manager.tts_engine.setProperty('rate', 220)
-            return "Speech rate set to fast, sir."
-        return "Speech rate adjustment not available on this platform."
+            try:
+                self.jarvis.enhanced_speech_manager.tts_engine.setProperty('rate', 225)
+            except Exception:
+                pass
+        return "Speech rate set to fast, sir."
     
     def _handle_change_accent(self, cmd, cmd_lower):
         """Change accent/voice"""
@@ -4578,22 +5291,32 @@ class EnhancedCommandProcessor(CommandProcessor):
     def _handle_voice_style(self, cmd, cmd_lower):
         """Change voice style"""
         styles = {
-            'professional': {'rate': 180, 'volume': 0.9},
-            'casual': {'rate': 160, 'volume': 0.8},
-            'excited': {'rate': 220, 'volume': 1.0},
-            'calm': {'rate': 150, 'volume': 0.7},
+            'professional': {'rate': 185, 'volume': 0.9},
+            'casual': {'rate': 170, 'volume': 0.85},
+            'excited': {'rate': 215, 'volume': 1.0},
+            'calm': {'rate': 150, 'volume': 0.75},
         }
         
         if "to " in cmd_lower:
             style = cmd_lower.split("to ", 1)[1].strip()
             if style in styles:
+                params = styles[style]
+                self.jarvis.config.set('tts_rate', int(params['rate']))
                 if self.jarvis.os_type == OSType.WINDOWS and self.jarvis.enhanced_speech_manager.tts_engine:
-                    params = styles[style]
-                    self.jarvis.enhanced_speech_manager.tts_engine.setProperty('rate', params['rate'])
-                    self.jarvis.enhanced_speech_manager.tts_engine.setProperty('volume', params['volume'])
-                    return f"Voice style changed to {style}, sir."
+                    try:
+                        self.jarvis.enhanced_speech_manager.tts_engine.setProperty('rate', params['rate'])
+                        self.jarvis.enhanced_speech_manager.tts_engine.setProperty('volume', params['volume'])
+                    except Exception:
+                        pass
+                return f"Voice style changed to {style}, sir."
         
         return f"Available styles: {', '.join(styles.keys())}, sir."
+
+    def _handle_diagnostics(self, cmd, cmd_lower):
+        """Run full system & API diagnostics when user reports an issue."""
+        if hasattr(self.jarvis, 'run_system_diagnostics'):
+            return self.jarvis.run_system_diagnostics()
+        return self.jarvis.system_controller.get_system_info()
 
 # ============================================================================
 # LOW-LATENCY AUDIO INPUT ENGINE (VAD + PRE-ROLL + BARGE-IN)
@@ -4632,7 +5355,8 @@ class AudioInputEngine:
             self._pa = pyaudio.PyAudio()
             # Probe default input device
             info = self._pa.get_default_input_device_info()
-            self.available = bool(info and info.get('maxInputChannels', 0) > 0)
+            channels = info.get('maxInputChannels', 0) if info else 0
+            self.available = isinstance(channels, (int, float)) and channels > 0
         except Exception as e:
             logger.debug(f"AudioInputEngine PyAudio unavailable ({e})")
             self.available = False
@@ -4975,10 +5699,10 @@ class ListeningAnalyzer:
             "heard_text": heard_text or "",
             "failed_reason": failed_reason,
             "confidence": round(float(confidence), 3),
-            "meaningful_speech": bool(meaningful_speech),
-            "noise_interfered": bool(noise_interfered),
-            "sentence_complete": bool(sentence_complete),
-            "intent_understood": bool(intent_understood),
+            "meaningful_speech": meaningful_speech,
+            "noise_interfered": noise_interfered,
+            "sentence_complete": sentence_complete,
+            "intent_understood": intent_understood,
             "snr_db": round(float(snr_db), 1),
             "recognition_ms": round(float(recognition_ms), 1),
         }
@@ -5044,7 +5768,7 @@ class ConfirmationClassifier:
 class ProductivitySuite:
     """Safe calculator, unit converter, timers, notes, reminders, and document summarizer."""
 
-    _SAFE_OPS = {
+    _SAFE_OPS: Dict[Any, Any] = {
         ast.Add: lambda a, b: a + b,
         ast.Sub: lambda a, b: a - b,
         ast.Mult: lambda a, b: a * b,
@@ -5525,7 +6249,7 @@ class AutonomousTaskBrain:
         if not results:
             return None
         joined = " ".join(r.strip() for r in results if r and r.strip())
-        self.jarvis.context_memory.add_interaction(utterance, target=plan[-1].get("tool"), result=joined[:200])
+        self.jarvis.context_memory.add_interaction(utterance, target=str(plan[-1].get("tool") or ""), result=joined[:200])
         return joined
 
 
@@ -5627,7 +6351,7 @@ class JarvisMarkIEnhanced:
         self._cancel_event = threading.Event()
         self.services_ready = {
             'ai': bool(self.config.get('api_key')),
-            'mic': bool(self.mic is not None),
+            'mic': self.mic is not None,
             'tts': True,
         }
         
@@ -5741,7 +6465,7 @@ class JarvisMarkIEnhanced:
                 self.last_user_language = conv["language"]
         return conv
 
-    def speak(self, text: str, language: str = None, human_like: bool = None, save_audio_path: Optional[str] = None):
+    def speak(self, text: str, language: Optional[str] = None, human_like: Optional[bool] = None, save_audio_path: Optional[str] = None):
         """Enhanced speak method with optional barge-in monitoring and audio saving."""
         self.set_state(SystemState.SPEAKING)
         interrupted = False
@@ -5812,7 +6536,21 @@ class JarvisMarkIEnhanced:
         min_conf = float(self.config.get('min_stt_confidence', 0.45))
 
         try:
-            raw_res = self.recognizer.recognize_google(audio, language=stt_lang, show_all=True)
+            raw_res = None
+            openai_key = (self.config.get('openai_api_key', '') or os.environ.get('OPENAI_API_KEY', '')).strip()
+            stt_mode = str(self.config.get('stt_engine', 'auto')).lower()
+            if stt_mode == 'whisper' or (stt_mode == 'auto' and openai_key):
+                try:
+                    if hasattr(self.recognizer, 'recognize_whisper_api') and openai_key:
+                        raw_res = self.recognizer.recognize_whisper_api(audio, api_key=openai_key)
+                    elif hasattr(self.recognizer, 'recognize_whisper'):
+                        raw_res = self.recognizer.recognize_whisper(audio)
+                except Exception as w_exc:
+                    logger.debug(f"Whisper STT fallback to Google ({w_exc})")
+                    raw_res = None
+
+            if raw_res is None:
+                raw_res = getattr(self.recognizer, 'recognize_google')(audio, language=stt_lang, show_all=True)
             rec_ms = (time.perf_counter() - t0) * 1000.0
 
             text = None
@@ -5917,7 +6655,7 @@ class JarvisMarkIEnhanced:
         self.speak("Keeping JARVIS online, sir.", language="en")
         return False
 
-    def listen(self, timeout: float = None) -> Optional[str]:
+    def listen(self, timeout: Optional[float] = None) -> Optional[str]:
         """Listen for voice input using VAD + pre-roll buffer with sr.Microphone fallback."""
         if not self.recognizer:
             return None
@@ -6172,6 +6910,37 @@ class JarvisMarkIEnhanced:
         )
         self.set_state(SystemState.INTERRUPTED if interrupted_flag["value"] else SystemState.IDLE)
         return response, interrupted_flag["value"], metrics
+
+    def run_system_diagnostics(self, check_network: bool = True) -> str:
+        """Perform a diagnostic status check across all APIs, audio hardware, and modules."""
+        checks = []
+        checks.append(f"OS: {self.os_manager.os_info.system} {self.os_manager.os_info.release} (Python {self.os_manager.os_info.python_version})")
+
+        api_key = (self.config.get('api_key', '') or os.environ.get('OPENROUTER_API_KEY', '')).strip()
+        net_status = "skipped"
+        if check_network:
+            try:
+                r = requests.get("https://openrouter.ai/api/v1/models", timeout=2.5)
+                net_status = f"reachable (HTTP {r.status_code})"
+            except Exception as exc:
+                net_status = f"unreachable ({type(exc).__name__})"
+        checks.append(f"AI (OpenRouter): {'Key set' if api_key else 'OPENROUTER_API_KEY missing in .env'} | Network: {net_status}")
+
+        w_key = (self.config.get('weather_api_key', '') or os.environ.get('WEATHER_API_KEY', '')).strip()
+        checks.append(f"Weather API: {'Configured' if w_key else 'WEATHER_API_KEY not set'}")
+
+        eleven_key = (self.config.get('elevenlabs_api_key', '') or os.environ.get('ELEVENLABS_API_KEY', '')).strip()
+        voices = self.enhanced_speech_manager.get_available_voices()
+        checks.append(f"TTS: {len(voices)} local voice(s) ({', '.join(voices[:2])}) | ElevenLabs: {'Configured' if eleven_key else 'Off (using local/gTTS)'}")
+
+        mic_ok = self.mic is not None
+        ae_ok = bool(self.audio_engine and self.audio_engine.available)
+        checks.append(f"Audio/Mic: {'Ready' if mic_ok else 'Unavailable (Text Mode)'} | VAD/Clap: {'Armed' if ae_ok else 'Off'}")
+
+        tw_ok = bool((self.config.get('twilio_account_sid', '') or os.environ.get('TWILIO_ACCOUNT_SID', '')).strip())
+        checks.append(f"Media: yt-dlp={'OK' if YOUTUBE_DL_AVAILABLE else 'Missing'}, VLC={'OK' if VLC_AVAILABLE else 'Browser fallback'} | Twilio VOIP: {'Configured' if tw_ok else 'Off (WhatsApp mode)'}")
+
+        return "System Diagnostics Report, sir:\n" + "\n".join(f"- {c}" for c in checks)
 
     def get_startup_greeting(self) -> str:
         """Return a natural, single startup greeting reflecting actual readiness."""

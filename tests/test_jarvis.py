@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from datetime import datetime
 from pathlib import Path
+from typing import Any, Optional
 from unittest.mock import MagicMock, patch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -16,7 +17,22 @@ if str(REPO_ROOT) not in sys.path:
 if str(MAIN_DIR) not in sys.path:
     sys.path.insert(0, str(MAIN_DIR))
 
-import jarvis  # noqa: E402
+from MAIN_JARVIS_SOFTWARE import jarvis  # noqa: E402
+sys.modules.setdefault("jarvis", jarvis)
+
+
+def _make_speak_stub(spoken: list[str]):
+    """Build a test stub matching JarvisMarkIEnhanced.speak's signature."""
+    def _fake_speak(
+        text: str,
+        language: Optional[str] = None,
+        human_like: Optional[bool] = None,
+        save_audio_path: Optional[str] = None,
+    ):
+        spoken.append(text)
+        return False
+
+    return _fake_speak
 
 
 class TestJarvisBackend(unittest.TestCase):
@@ -37,7 +53,24 @@ class TestJarvisBackend(unittest.TestCase):
         self.ld = jarvis.EnhancedLanguageDetector()
 
         class DummyJarvis:
-            pass
+            config: Any
+            data_manager: Any
+            os_manager: Any
+            os_type: Any
+            context_memory: Any
+            language_detector: Any
+            enhanced_speech_manager: Any
+            ai: Any
+            safety_layer: Any
+            app_controller: Any
+            whatsapp_controller: Any
+            web_automation: Any
+            vscode_controller: Any
+            file_manager: Any
+            system_controller: Any
+            weather_service: Any
+            music_controller: Any
+            set_mode: Any
 
         self.dj = DummyJarvis()
         self.dj.config = self.cfg
@@ -224,10 +257,12 @@ class TestJarvisBackend(unittest.TestCase):
         target_file = self.tmp_path / "important.txt"
         target_file.write_text("keep me")
         res = self.proc.process(f"delete {target_file}")
+        assert res is not None
         self.assertTrue(res.startswith("CONFIRM_DELETE"))
 
         # Unrelated command containing 'ok' or 'yes' must not execute pending delete
         time_res = self.proc.process("ok what time is it")
+        assert time_res is not None
         self.assertIn("The current time is", time_res)
         self.assertTrue(target_file.exists())
         self.assertIsNone(self.proc.pending_confirmation)
@@ -238,6 +273,7 @@ class TestJarvisBackend(unittest.TestCase):
         self.dj.whatsapp_controller.send_message.assert_called_once_with("John Doe", "Meet at 5 PM")
 
         res = self.proc.process("create file named MyScript.py")
+        assert res is not None
         self.assertIn("MyScript.py", res)
         self.assertTrue((self.tmp_path / "jarvis_projects" / "MyScript.py").exists())
 
@@ -246,15 +282,18 @@ class TestJarvisBackend(unittest.TestCase):
         src_file.write_text("hello")
         renamed = self.tmp_path / "Beta.txt"
         res_rename = self.proc.process(f"rename {src_file} to Beta.txt")
+        assert res_rename is not None
         self.assertIn("Beta.txt", res_rename)
         self.assertTrue(renamed.exists())
 
         res_search = self.proc.process("search files for Beta*")
+        assert res_search is not None
         self.assertIn("Beta.txt", res_search)
 
         dest_dir = self.tmp_path / "archive"
         dest_dir.mkdir()
         res_move = self.proc.process(f"move {renamed} to {dest_dir}")
+        assert res_move is not None
         self.assertIn("Moved", res_move)
         self.assertTrue((dest_dir / "Beta.txt").exists())
 
@@ -276,12 +315,15 @@ class TestJarvisBackend(unittest.TestCase):
             self.assertGreaterEqual(int(np.min(arr)), -32767)
 
     def test_jarvis_core_graceful_mic_fallback(self):
-        with patch("jarvis.sr.Microphone", side_effect=OSError("No Default Input Device Available")):
+        with patch("jarvis.sr.Microphone", side_effect=OSError("No Default Input Device Available")), \
+             patch("jarvis.AudioInputEngine._init_pyaudio", return_value=None):
             core = jarvis.JarvisMarkIEnhanced()
             try:
                 self.assertIsNone(core.recognizer)
                 self.assertIsNone(core.mic)
-                self.assertIn("The current time is", core.process_command("what time is it"))
+                time_reply = core.process_command("what time is it")
+                assert time_reply is not None
+                self.assertIn("The current time is", time_reply)
             finally:
                 core.system_monitor.stop_monitoring()
                 core.data_manager.shutdown()
@@ -303,8 +345,12 @@ class TestJarvisBackend(unittest.TestCase):
         ]:
             self.assertIsNone(self.proc.process(conv), msg=f"Hijacked conversational turn: {conv}")
 
-        self.assertIn("The current time is", self.proc.process("kitne baje hain"))
-        self.assertIn("Today is", self.proc.process("aaj ki date kya hai"))
+        hindi_time = self.proc.process("kitne baje hain")
+        assert hindi_time is not None
+        self.assertIn("The current time is", hindi_time)
+        hindi_date = self.proc.process("aaj ki date kya hai")
+        assert hindi_date is not None
+        self.assertIn("Today is", hindi_date)
 
     def test_system_state_enum_and_speech_interrupt(self):
         expected = {
@@ -346,6 +392,7 @@ class TestJarvisBackend(unittest.TestCase):
         cm.add_message("assistant", "Sure! What kind of AI project?", source="voice", language="en")
 
         saved = cm.get_conversation(cid)
+        assert saved is not None
         self.assertEqual(saved["headline"], "Help me plan my AI project")
         self.assertEqual(len(saved["messages"]), 2)
 
@@ -357,10 +404,12 @@ class TestJarvisBackend(unittest.TestCase):
         # Rename & reload from disk
         self.assertTrue(cm.rename_conversation(cid, "AI Architecture Plan"))
         cm2 = jarvis.ConversationManager(str(self.tmp_path / "convs"))
-        self.assertEqual(cm2.get_conversation(cid)["headline"], "AI Architecture Plan")
+        reloaded = cm2.get_conversation(cid)
+        assert reloaded is not None
+        self.assertEqual(reloaded["headline"], "AI Architecture Plan")
 
         # Restore into AI context
-        self.dj.ai.load_conversation_history(cm2.get_conversation(cid)["messages"])
+        self.dj.ai.load_conversation_history(reloaded["messages"])
         self.assertEqual(len(self.dj.ai.conversation_context), 2)
 
         # Delete
@@ -399,6 +448,7 @@ class TestGuiAndPackaging(unittest.TestCase):
 
         mod_path = REPO_ROOT / "src" / "modules" / "jarvisgui.py"
         spec = importlib.util.spec_from_file_location("root_src_modules_jarvisgui", mod_path)
+        assert spec is not None and spec.loader is not None
         alt_gui_mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(alt_gui_mod)
         self.assertTrue(callable(getattr(alt_gui_mod, "main", None)))
@@ -457,8 +507,14 @@ class TestGuiAndPackaging(unittest.TestCase):
             for st in ("LISTENING", "USER_SPEAKING", "THINKING", "SPEAKING", "INTERRUPTED", "ERROR", "ONLINE"):
                 hud.handle_state_change(st)
                 self.assertEqual(hud.arc_reactor.state, st)
+                self.assertEqual(hud.mini_reactor.core.state, st)
             hud.handle_audio_level(0.75)
             self.assertAlmostEqual(hud.arc_reactor.audio_level, 0.75, places=2)
+            self.assertAlmostEqual(hud.mini_reactor.core.audio_level, 0.75, places=2)
+            hud.minimize_to_mini()
+            self.assertTrue(hud.mini_reactor.isVisible())
+            hud.restore_from_mini()
+            self.assertFalse(hud.mini_reactor.isVisible())
             hud.handle_language_detected("hinglish")
             self.assertEqual(hud.lang_badge.text(), "HINGLISH")
         finally:
@@ -502,7 +558,7 @@ class TestStreamingPipeline(unittest.TestCase):
 
     def test_process_command_streaming_speaks_sentences_early_and_logs_metrics(self):
         spoken = []
-        self.dj.speak = lambda text, **kw: spoken.append(text) or False
+        setattr(self.dj, "speak", _make_speak_stub(spoken))
 
         def fake_stream(prompt, language_hint="auto", on_token=None, on_sentence=None, cancel_event=None):
             if on_token:
@@ -523,10 +579,16 @@ class TestStreamingPipeline(unittest.TestCase):
 
     def test_male_only_voices_and_punjabi_detection_and_transliteration(self):
         avail = self.dj.enhanced_speech_manager.get_available_voices()
-        for female in ("Samantha", "Veena", "Lekha", "Victoria", "Monica", "Anna", "Alice"):
-            self.assertNotIn(female, avail)
-        self.assertIn("Daniel", avail)
-        self.assertIn("Rishi", avail)
+        female_names = ("samantha", "veena", "lekha", "victoria", "monica", "anna", "alice", "zira", "hazel")
+        for voice in avail:
+            for female in female_names:
+                self.assertNotIn(female, voice.lower())
+
+        # Verify macOS male voices specifically
+        darwin_mgr = jarvis.EnhancedSpeechManager(jarvis.OSType.DARWIN, self.dj.config, self.dj.language_detector)
+        darwin_avail = darwin_mgr.get_available_voices()
+        self.assertIn("Daniel", darwin_avail)
+        self.assertIn("Rishi", darwin_avail)
 
         ld = self.dj.language_detector
         self.assertEqual(ld.detect_style("Hello, open VS Code please"), "en")
@@ -573,6 +635,72 @@ class TestStreamingPipeline(unittest.TestCase):
         self.assertEqual(self.dj._recognize_audio(object()), "open chrome")
         self.assertFalse(self.dj.last_unclear_speech)
 
+    def test_background_noise_cancellation_and_main_voice_isolation(self):
+        import numpy as np
+
+        eng = jarvis.AudioInputEngine.__new__(jarvis.AudioInputEngine)
+        eng.config = self.dj.config
+        eng.noise_floor = 250.0
+        eng.band_noise_floor = 120.0
+        eng.main_voice_rms = 0.0
+        eng.noise_psd = None
+        eng.available = True
+        eng._pa = None
+        eng._stream = None
+        eng._lock = jarvis.threading.Lock()
+        eng.audio_level_callback = None
+        eng._last_clap_trigger_time = 0.0
+        eng.last_capture_meta = {}
+        eng._init_dsp_tables()
+
+        sr_rate = 16000
+        # 1. Calibrate on loud 50Hz fan hum + 6kHz hiss (no voice) -> should NOT lock out speech
+        t_frame = np.arange(480) / float(sr_rate)
+        fan_hum = (np.sin(2 * np.pi * 50 * t_frame) * 3000 + np.sin(2 * np.pi * 6000 * t_frame) * 1200).astype(np.int16).tobytes()
+        speech_1k = (np.sin(2 * np.pi * 1000 * t_frame) * 1600 + np.sin(2 * np.pi * 50 * t_frame) * 2000).astype(np.int16).tobytes()
+
+        fake_stream = MagicMock()
+        fake_stream.is_active.return_value = True
+        # 20 calibration frames of fan hum + hiss
+        fake_stream.read.side_effect = [fan_hum] * 25
+        eng._open_stream = MagicMock(return_value=fake_stream)
+        eng.calibrate(duration=0.6)
+        self.assertLess(eng.band_noise_floor, 900.0)
+
+        # 2. capture_utterance: 10 frames fan hum, then 20 frames main voice + hum, then 35 frames fan hum (silence tail)
+        eng._stream = fake_stream
+        fake_stream.read.side_effect = [fan_hum] * 10 + [speech_1k] * 20 + [fan_hum] * 40
+        audio = eng.capture_utterance(timeout=3.0, phrase_limit=5.0)
+        self.assertIsNotNone(audio)
+        self.assertTrue(eng.last_capture_meta["speech_detected"])
+        self.assertGreater(eng.main_voice_rms, 500.0)
+
+        # 3. Verify _denoise_utterance suppresses 50Hz hum & preserves 1kHz voice energy
+        t_utt = np.arange(16000) / float(sr_rate)
+        noisy_utt = (
+            np.sin(2 * np.pi * 1000 * t_utt) * 1800
+            + np.sin(2 * np.pi * 50 * t_utt) * 3200
+            + np.sin(2 * np.pi * 6000 * t_utt) * 1500
+        ).astype(np.int16)
+        cleaned = eng._denoise_utterance(noisy_utt)
+        freqs = np.fft.rfftfreq(cleaned.size, d=1.0 / sr_rate)
+        spec = np.abs(np.fft.rfft(cleaned.astype(np.float32)))
+        e_50 = float(np.max(spec[(freqs >= 40) & (freqs <= 60)]))
+        e_1k = float(np.max(spec[(freqs >= 950) & (freqs <= 1050)]))
+        self.assertGreater(e_1k, e_50 * 5.0)
+
+        # 4. Verify _select_best_input_device skips Stereo Mix and picks Microphone Array
+        fake_pa = MagicMock()
+        fake_pa.get_default_input_device_info.return_value = {"index": 1, "name": "Stereo Mix (Realtek(R) Audio)", "maxInputChannels": 2, "hostApi": 0}
+        fake_pa.get_device_count.return_value = 3
+        fake_pa.get_device_info_by_index.side_effect = [
+            {"index": 0, "name": "Microsoft Sound Mapper - Input", "maxInputChannels": 2, "hostApi": 0},
+            {"index": 1, "name": "Stereo Mix (Realtek(R) Audio)", "maxInputChannels": 2, "hostApi": 0},
+            {"index": 2, "name": "Microphone Array (Intel Smart Sound)", "maxInputChannels": 2, "hostApi": 0},
+        ]
+        eng._pa = fake_pa
+        self.assertEqual(eng._select_best_input_device(), 2)
+
     def test_clap_shutdown_confirmation_positive_negative_unclear(self):
         C = jarvis.ConfirmationClassifier
         for pos in ("yes", "yeah", "haan", "haan ji", "hanji", "sure", "okay", "go ahead", "turn off", "shut down"):
@@ -583,7 +711,7 @@ class TestStreamingPipeline(unittest.TestCase):
             self.assertEqual(C.classify(unc), "unclear", msg=unc)
 
         spoken = []
-        self.dj.speak = lambda text, **kw: spoken.append(text) or False
+        setattr(self.dj, "speak", _make_speak_stub(spoken))
         self.dj.listen = MagicMock(side_effect=["nahi ji"])
         self.assertFalse(self.dj.handle_clap_shutdown_confirmation())
         self.assertIn("Should I turn myself off?", spoken[0])
@@ -624,6 +752,58 @@ class TestStreamingPipeline(unittest.TestCase):
         self.assertEqual(out, "".join(chunks_text).strip())
         self.assertNotIn("à¤", out)
 
+    def test_ollama_offline_and_online_fallback_streaming(self):
+        import json as _json
+
+        # 1. Offline mode (no OpenRouter key) routes to local Ollama /api/chat
+        self.dj.ai.set_api_key("")
+        self.dj.config.set("llm_mode", "auto")
+        self.dj.ai.ensure_ollama_running = MagicMock(return_value=True)
+        self.dj.ai._resolve_ollama_model = MagicMock(return_value="jarvis-mark1")
+
+        fake_post_resp = MagicMock()
+        fake_post_resp.status_code = 200
+        fake_post_resp.raise_for_status = MagicMock()
+        fake_post_resp.json.return_value = {"message": {"content": "Offline JARVIS Mark-I online, sir."}}
+
+        with patch.object(self.dj.ai.ollama_session, "post", return_value=fake_post_resp) as mock_post:
+            res = self.dj.ai.query("status report", use_cache=False)
+            self.assertEqual(res, "Offline JARVIS Mark-I online, sir.")
+            self.assertIn("/api/chat", mock_post.call_args[0][0])
+
+        # 2. Online mode with network failure automatically falls back to local Ollama
+        self.dj.ai.set_api_key("test-key")
+        self.dj.config.set("llm_mode", "auto")
+        self.dj.ai.session.post = MagicMock(side_effect=jarvis.requests.ConnectionError("offline"))
+        with patch.object(self.dj.ai.ollama_session, "post", return_value=fake_post_resp):
+            res2 = self.dj.ai.query("who made you", use_cache=False)
+            self.assertEqual(res2, "Offline JARVIS Mark-I online, sir.")
+
+        # 3. Streaming in offline mode emits tokens and sentences cleanly
+        self.dj.config.set("llm_mode", "offline")
+        stream_lines = [
+            _json.dumps({"message": {"content": "Yes sir, "}, "done": False}).encode("utf-8"),
+            _json.dumps({"message": {"content": "running locally."}, "done": True}).encode("utf-8"),
+        ]
+        fake_stream_resp = MagicMock()
+        fake_stream_resp.raise_for_status = MagicMock()
+        fake_stream_resp.iter_lines.side_effect = lambda decode_unicode=False: stream_lines
+        fake_ctx = MagicMock()
+        fake_ctx.__enter__.return_value = fake_stream_resp
+        fake_ctx.__exit__.return_value = False
+
+        tokens = []
+        sentences = []
+        with patch.object(self.dj.ai.ollama_session, "post", return_value=fake_ctx):
+            streamed = self.dj.ai.query_stream(
+                "hello jarvis",
+                on_token=tokens.append,
+                on_sentence=sentences.append,
+            )
+        self.assertEqual(streamed, "Yes sir, running locally.")
+        self.assertEqual(tokens, ["Yes sir, ", "running locally."])
+        self.assertTrue(len(sentences) >= 1)
+
     def test_autonomous_task_brain_multi_step_and_cancellation(self):
         import threading
 
@@ -636,12 +816,14 @@ class TestStreamingPipeline(unittest.TestCase):
         self.dj.ai.query = MagicMock(return_value='{"plan": [{"tool": "pause_music", "args": {}}, {"tool": "open_app", "args": {"app": "vscode"}}]}')
 
         res = brain.plan_and_execute("Pause the music and open VS Code")
+        assert res is not None
         self.assertIn("Playback paused", res)
         self.assertIn("Visual Studio Code", res)
 
         ev = threading.Event()
         ev.set()
         cancelled = brain.plan_and_execute("open chrome", cancel_event=ev, plan_override=[{"tool": "open_app", "args": {"app": "chrome"}}])
+        assert cancelled is not None
         self.assertIn("cancelled", cancelled.lower())
 
     def test_vscode_create_project_backup_and_fix_and_run(self):
@@ -654,17 +836,18 @@ class TestStreamingPipeline(unittest.TestCase):
                 self.dj.vscode_controller.output_dir = Path(tmp)
                 self.dj.vscode_controller.open_in_vscode = MagicMock(return_value="Opened")
                 proj_dir, msg = self.dj.vscode_controller.create_project("DemoBot")
-                self.assertTrue((proj_dir / "main.py").exists())
+                proj_path = Path(proj_dir)
+                self.assertTrue((proj_path / "main.py").exists())
                 self.assertIn("DemoBot", msg)
 
-                buggy = proj_dir / "buggy.py"
+                buggy = proj_path / "buggy.py"
                 buggy.write_text("print(1 / 0)\n", encoding="utf-8")
                 self.dj.ai.query = MagicMock(return_value="print('fixed_ok')\n")
                 res = self.dj.vscode_controller.fix_and_run(buggy, self.dj.ai)
                 self.assertIn("fixed_ok", res)
-                self.assertTrue((proj_dir / "buggy.py.bak").exists())
+                self.assertTrue((proj_path / "buggy.py.bak").exists())
 
-                search_res = self.dj.vscode_controller.search_in_project("fixed_ok", proj_dir)
+                search_res = self.dj.vscode_controller.search_in_project("fixed_ok", proj_path)
                 self.assertIn("buggy.py", search_res)
 
                 blocked = self.dj.vscode_controller.run_terminal_command("rm -rf /", cwd=proj_dir, safety_layer=self.dj.safety_layer)
@@ -733,7 +916,9 @@ class TestStreamingPipeline(unittest.TestCase):
 
         # Empty query never hits search_youtube; open_youtube never passes empty query
         self.dj.web_automation.open_url = MagicMock(return_value="Opening https://www.youtube.com, sir.")
-        self.assertIn("youtube.com", self.dj.process_command("open youtube"))
+        yt_res = self.dj.process_command("open youtube")
+        assert yt_res is not None
+        self.assertIn("youtube.com", yt_res)
 
     def test_whatsapp_contact_extraction_hinglish_and_call_verification(self):
         cp = self.dj.command_processor
@@ -755,6 +940,206 @@ class TestStreamingPipeline(unittest.TestCase):
 
         wc._macos_whatsapp_call_ui = MagicMock(return_value=("logged_out", "WhatsApp appears to be logged out."))
         self.assertIn("logged out", wc.make_call("Dad"))
+
+        # Natural spoken WhatsApp message formats (without colon)
+        wc.send_message = MagicMock(side_effect=lambda c, m: f"Sending WhatsApp message to {c}, sir.")
+        self.assertIn("Mom", self.dj.process_command("send message to Mom saying I am on my way"))
+        wc.send_message.assert_called_with("Mom", "I am on my way")
+        self.assertIn("Dad", self.dj.process_command("Dad ko WhatsApp pe message bhej hello"))
+        wc.send_message.assert_called_with("Dad", "hello")
+
+    def test_language_detection_and_male_hindi_hinglish_tts(self):
+        # 1. Language detection across English, Hinglish, Hindi, Punjabi
+        ld = self.dj.language_detector
+        self.assertEqual(ld.detect_style("do it properly please"), "en")
+        self.assertEqual(ld.detect_style("Mom ko WhatsApp pe message bhej"), "hinglish")
+        self.assertEqual(ld.detect_style("hindi me clear male voice chahiye"), "hinglish")
+        self.assertEqual(ld.detect_style("नमस्ते जार्विस, क्या हाल है?"), "hi")
+        self.assertEqual(ld.detect_style("sat sri akal paaji kiddan"), "pa")
+
+        # 2. Windows TTS routes Hindi/Hinglish through male neural edge-tts (not female gTTS) with SAPI5 fallback
+        esm = jarvis.EnhancedSpeechManager(jarvis.OSType.WINDOWS, self.dj.config, ld)
+        esm._speak_edge_tts_interruptible = MagicMock(return_value=True)
+        esm._speak_windows_sapi = MagicMock(return_value=True)
+        esm.speak("Namaste sir, main ready hoon.", language="hinglish", human_like=True)
+        esm._speak_edge_tts_interruptible.assert_called_once()
+        esm._speak_windows_sapi.assert_not_called()
+
+        # When offline (edge-tts returns False), falls back to male SAPI5 with Roman transliteration
+        esm._speak_edge_tts_interruptible.return_value = False
+        esm.speak("नमस्ते सर", language="hi", human_like=True)
+        esm._speak_windows_sapi.assert_called_once()
+
+    def test_voice_mute_unmute_and_band_ho_shutdown(self):
+        # 1. Voice mute & unmute commands
+        self.dj.voice_muted = False
+        r_mute = self.dj.process_command("chup ho ja")
+        self.assertTrue(self.dj.voice_muted)
+        self.assertIn("Muted", r_mute)
+
+        r_unmute = self.dj.process_command("unmute")
+        self.assertFalse(self.dj.voice_muted)
+        self.assertIn("Unmuted", r_unmute)
+
+        # 2. Voice exit / "band ho ja" shuts down JARVIS
+        self.dj.shutdown_requested = False
+        r_exit = self.dj.process_command("jarvis band ho ja")
+        self.assertTrue(self.dj.shutdown_requested)
+        self.assertIn("Shutting down", r_exit)
+
+
+class TestWindowsFeatures(unittest.TestCase):
+    def setUp(self):
+        self._orig_cwd = os.getcwd()
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.tmp_path = Path(self._tmpdir.name)
+        os.chdir(self.tmp_path)
+        self.cfg = jarvis.ConfigManager(str(self.tmp_path / "jarvis_config.json"))
+        self.cfg.config["music_cache_dir"] = str(self.tmp_path / "music_cache")
+        self.cfg.get.cache_clear()
+        self.dm = jarvis.DataManager(str(self.tmp_path / "jarvis_data.json"))
+        self.cm = jarvis.ContextMemory()
+        self.sl = jarvis.SafetyLayer(self.cfg)
+        self.ld = jarvis.EnhancedLanguageDetector()
+
+    def tearDown(self):
+        self.dm.shutdown()
+        os.chdir(self._orig_cwd)
+        self._tmpdir.cleanup()
+
+    def test_windows_safety_paths(self):
+        self.assertFalse(self.sl.is_path_safe("C:\\Windows\\System32\\cmd.exe"))
+        self.assertFalse(self.sl.is_path_safe("c:\\windows\\explorer.exe"))
+        self.assertFalse(self.sl.is_path_safe("C:\\Program Files\\SomeApp"))
+        self.assertTrue(self.sl.is_path_safe(str(self.tmp_path / "safe_note.txt")))
+
+    def test_windows_app_controller_open_close_and_window_ops(self):
+        ac = jarvis.ApplicationController(jarvis.OSType.WINDOWS, self.cm)
+        with patch("jarvis.os.startfile") as mock_start, patch("jarvis.subprocess.Popen") as mock_popen:
+            res_settings = ac.open_application("settings")
+            self.assertIn("Opening settings", res_settings)
+            mock_start.assert_called_with("ms-settings:")
+
+            with patch("jarvis.shutil.which", return_value="C:\\Windows\\System32\\notepad.exe"):
+                res_np = ac.open_application("notepad")
+                self.assertIn("notepad.exe", res_np)
+                mock_popen.assert_called()
+
+        with patch("jarvis.subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0)
+            res_close = ac.close_application("vscode")
+            self.assertIn("Closing vscode", res_close)
+            mock_run.assert_called_with(["taskkill", "/IM", "Code.exe", "/F"], capture_output=True, text=True, timeout=5)
+
+    def test_windows_system_controller_lock_volume_and_info(self):
+        sc = jarvis.SystemController(jarvis.OSType.WINDOWS, self.sl)
+        with patch("jarvis.subprocess.run") as mock_run:
+            res_lock = sc.lock_system()
+            self.assertEqual(res_lock, "System locked, sir.")
+            mock_run.assert_called_with(["rundll32.exe", "user32.dll,LockWorkStation"], check=True)
+
+        with patch("jarvis.pyautogui.press") as mock_press:
+            res_vol = sc.set_system_volume(40)
+            self.assertEqual(res_vol, "System volume set to 40%, sir.")
+            self.assertEqual(mock_press.call_count, 70)
+
+        info = sc.get_system_info()
+        self.assertIn("CPU:", info)
+        self.assertIn("Memory:", info)
+
+        fake_bat = MagicMock(percent=55, power_plugged=False, secsleft=4294967295)
+        with patch("jarvis.psutil.sensors_battery", return_value=fake_bat):
+            bat_str = sc.get_battery_status()
+            self.assertIn("calculating", bat_str)
+            self.assertNotIn("1193046", bat_str)
+
+    def test_windows_whatsapp_and_music_browser_fallback(self):
+        wc = jarvis.WhatsAppController(self.cfg, self.dm)
+        wc.os_type = "Windows"
+        with patch("jarvis.os.startfile") as mock_start:
+            res_open = wc.open_whatsapp()
+            self.assertIn("WhatsApp opened", res_open)
+            mock_start.assert_called_once_with("whatsapp:")
+
+        mc = jarvis.YouTubeMusicController(self.cfg, self.dm)
+        mc.vlc_player = None
+        mc.search_youtube = MagicMock(return_value=[{"title": "Test Track", "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ", "uploader": "Artist"}])
+        with patch.object(mc, "_open_in_browser", return_value=True) as mock_browser:
+            res_play = mc.play_youtube("Test Track")
+            self.assertIn("Playing Test Track on YouTube in your browser", res_play)
+            mock_browser.assert_called_once_with("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+
+    def test_windows_vscode_venv_and_gtts_pygame_path(self):
+        vc = jarvis.VSCodeController(self.cfg, self.dm)
+        proj = self.tmp_path / "win_proj"
+        scripts_py = proj / ".venv" / "Scripts" / "python.exe"
+        scripts_py.parent.mkdir(parents=True)
+        scripts_py.write_text("", encoding="utf-8")
+        with patch("jarvis.subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+            res = vc.install_packages(["requests"], project_dir=proj)
+            self.assertIn("Installed requests", res)
+            called_cmd = mock_run.call_args.args[0]
+            self.assertEqual(called_cmd[0], str(scripts_py))
+
+        mgr = jarvis.EnhancedSpeechManager(jarvis.OSType.WINDOWS, self.cfg, self.ld)
+        with patch.object(mgr, "_play_audio_pygame_interruptible", return_value=True) as mock_pg, patch("jarvis.gTTS") as mock_gtts:
+            ok = mgr._speak_gtts_interruptible("Namaste", lang="hi")
+            self.assertTrue(ok)
+            mock_gtts.assert_called_once()
+            mock_pg.assert_called_once()
+
+    def test_v2_diagnostics_feedback_loop_and_syntax_self_test(self):
+        with patch("jarvis.sr.Microphone", side_effect=OSError("No Mic")):
+            core = jarvis.JarvisMarkIEnhanced()
+            try:
+                with patch("jarvis.requests.get", side_effect=OSError("offline")):
+                    diag = core.process_command("it's not working")
+                assert diag is not None
+                self.assertIn("System Diagnostics Report", diag)
+                self.assertIn("AI (OpenRouter)", diag)
+
+                ok_py, _ = core.vscode_controller.verify_syntax("def f():\n    return 1\n", "python")
+                self.assertTrue(ok_py)
+                bad_py, err = core.vscode_controller.verify_syntax("def f(:\n", "python")
+                self.assertFalse(bad_py)
+                self.assertIn("syntax error", err.lower())
+                fp, lang = core.vscode_controller.create_file("schema", "sql")
+                self.assertEqual(lang, "sql")
+                self.assertEqual(Path(fp).suffix, ".sql")
+            finally:
+                core.system_monitor.stop_monitoring()
+                core.data_manager.shutdown()
+
+    def test_openrouter_free_fallback_key_management_and_offline_fallback(self):
+        ai = jarvis.AIInterface(self.cfg, self.dm)
+        ai.set_api_key("sk-or-test-key", model="openai/gpt-4o-mini")
+        self.assertEqual(ai.api_key, "sk-or-test-key")
+        self.assertEqual(ai.session.headers["Authorization"], "Bearer sk-or-test-key")
+
+        # 402/404 on paid model automatically falls back to openrouter/free
+        resp_402 = MagicMock(status_code=402)
+        resp_ok = MagicMock(status_code=200)
+        resp_ok.raise_for_status = MagicMock()
+        resp_ok.json.return_value = {"choices": [{"message": {"content": "OpenRouter works cleanly, sir."}}]}
+        ai.session.post = MagicMock(side_effect=[resp_402, resp_ok])
+        reply = ai.query("say hello", use_cache=False)
+        self.assertEqual(reply, "OpenRouter works cleanly, sir.")
+        self.assertEqual(ai.session.post.call_count, 2)
+        self.assertEqual(ai.session.post.call_args_list[1].kwargs["json"]["model"], "openrouter/free")
+
+        # Key verification helper
+        with patch("jarvis.requests.get", return_value=MagicMock(status_code=200)):
+            ok, msg = ai.verify_api_key("sk-or-test-key")
+            self.assertTrue(ok)
+            self.assertIn("verified", msg.lower())
+
+        # Empty-key fallback handles conversational turns cleanly when Ollama is unavailable
+        ai.set_api_key("")
+        ai.ensure_ollama_running = MagicMock(return_value=False)
+        ai.session.post = MagicMock(side_effect=RuntimeError("offline"))
+        joke = ai.query("tell me a joke", use_cache=False)
+        self.assertIn("sir", joke.lower())
 
 
 if __name__ == "__main__":
