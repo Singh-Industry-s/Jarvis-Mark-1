@@ -39,7 +39,6 @@ jobs:
             --windowed --noconfirm --clean `
             --paths MAIN_JARVIS_SOFTWARE `
             --add-data "Modelfile;." `
-            --add-data "jarvis_training_data.jsonl;." `
             MAIN_JARVIS_SOFTWARE/jarvisgui.py
 
       - name: Package Windows ZIP
@@ -86,7 +85,6 @@ jobs:
             --windowed --noconfirm --clean \
             --paths MAIN_JARVIS_SOFTWARE \
             --add-data "Modelfile:." \
-            --add-data "jarvis_training_data.jsonl:." \
             MAIN_JARVIS_SOFTWARE/jarvisgui.py
 
       - name: Package Linux TAR.GZ
@@ -134,7 +132,6 @@ jobs:
             --paths MAIN_JARVIS_SOFTWARE \
             --osx-entitlements-file entitlements.plist \
             --add-data "Modelfile:." \
-            --add-data "jarvis_training_data.jsonl:." \
             MAIN_JARVIS_SOFTWARE/jarvisgui.py
 
       - name: Package DMG and ZIP
